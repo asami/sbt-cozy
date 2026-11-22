@@ -29,6 +29,170 @@ final class CozyDevelopmentArtifactOverlaySpec extends AnyWordSpec with Matchers
       "repositoryRoot" -> Json.fromString(root.resolve("repo").toString),
       "resultFile" -> Json.fromString(root.resolve("result.json").toString), "mappings" -> Json.arr()))
 
+  private def _project_origin(role: String): CozyDevelopmentArtifactOverlay.ProjectOrigin = {
+    val target = java.nio.file.Paths.get("target").toAbsolutePath.normalize
+    Files.createDirectories(target)
+    val root = Files.createTempDirectory(target, "overlay-project-origin-").toRealPath()
+    val classes = Files.createDirectory(root.resolve("classes"))
+    val jar = root.resolve("source.jar")
+    val stream = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))
+    try {
+      stream.putNextEntry(new java.util.jar.JarEntry("example/Source.class"))
+      stream.write(Array[Byte](1, 2, 3))
+      stream.closeEntry()
+    } finally stream.close()
+    val coordinate = CozyDevelopmentArtifactOverlay.Coordinate("example", "source_2.12", "1.0")
+    val mapping = if (role == "source") "compile->compile;runtime->runtime" else "scalafix"
+    val declaration = CozyDevelopmentArtifactOverlay.ProjectReference(ProjectRef(root.toUri, "source"), coordinate, mapping, role)
+    CozyDevelopmentArtifactOverlay.ProjectOrigin(declaration, coordinate,
+      coordinate.copy(module = "source"), classes.toFile, jar.toFile)
+  }
+
+  "Scoped consumer classpaths" should {
+    "admit either exact source representation once across affected configurations" in {
+      Given("the declared project coordinate and its real product locations")
+      val origin = _project_origin("source")
+      val representations = Gen.oneOf(origin.classes, origin.jar)
+      val attributions = Gen.oneOf(origin.module, origin.rawModule)
+      val configurations = Gen.oneOf("Compile", "Test", "Runtime")
+      When("SBT supplies one exact product attributed with its actual raw projectID or derived Scala-cross coordinate")
+      val property = Prop.forAll(representations, attributions, configurations) { (file, module, configuration) =>
+        val entry = CozyDevelopmentArtifactOverlay.ClasspathEntry(file, Some(module))
+        val evidence = CozyDevelopmentArtifactOverlay.validateProjectOrigins(Vector(origin), Vector(entry), configuration)
+        evidence.head.hcursor.get[Vector[String]]("origins").toOption.contains(Vector(file.getCanonicalPath))
+      }
+      Then("all configurations preserve the actual single origin")
+      Test.check(Test.Parameters.default.withMinSuccessfulTests(30), property).passed shouldBe true
+    }
+
+    "reject copied, duplicate, missing, foreign and contradictory source origins" in {
+      Given("an admitted source and an identical JAR at an unapproved location")
+      val origin = _project_origin("source")
+      val copy = Files.copy(origin.jar.toPath, origin.jar.toPath.resolveSibling("copy.jar")).toFile
+      val classes = CozyDevelopmentArtifactOverlay.ClasspathEntry(origin.classes, None)
+      val jar = CozyDevelopmentArtifactOverlay.ClasspathEntry(origin.jar, Some(origin.module))
+      val copied = CozyDevelopmentArtifactOverlay.ClasspathEntry(copy, Some(origin.module))
+      val foreign = Files.createDirectory(origin.classes.toPath.resolveSibling("foreign-classes")).toFile
+      When("an effective classpath violates the exact origin contract")
+      val cases = Vector(Vector.empty, Vector(classes, jar), Vector(jar, jar), Vector(copied),
+        Vector(classes, copied), Vector(jar.copy(module = Some(origin.module.copy(version = "other")))),
+        Vector(copied.copy(module = Some(origin.rawModule))),
+        Vector(classes, jar.copy(module = Some(origin.rawModule))),
+        Vector(jar.copy(module = Some(origin.rawModule.copy(version = "other")))),
+        Vector(classes.copy(module = Some(origin.rawModule.copy(organization = "other")))),
+        Vector(classes.copy(module = Some(origin.rawModule.copy(module = "source_2.13")))),
+        Vector(jar, CozyDevelopmentArtifactOverlay.ClasspathEntry(foreign, None)))
+      Then("each case fails rather than accepting module-name or byte equality as provenance")
+      cases.foreach(entries => intercept[RuntimeException] {
+        CozyDevelopmentArtifactOverlay.validateProjectOrigins(Vector(origin), entries, "Compile")
+      })
+      intercept[RuntimeException] {
+        CozyDevelopmentArtifactOverlay.validateProjectOrigins(Vector(origin.copy(module = origin.module.copy(version = "other"))),
+          Vector(jar), "Runtime")
+      }
+    }
+
+    "keep Scalafix products outside every application classpath" in {
+      Given("a declared rules project")
+      val origin = _project_origin("scalafix")
+      When("application configurations contain no rule origin, a classes directory or a packaged copy")
+      Then("only the isolated form is admitted")
+      Vector("Compile", "Test", "Runtime").foreach { configuration =>
+        CozyDevelopmentArtifactOverlay.validateProjectOrigins(Vector(origin), Vector.empty, configuration).size shouldBe 1
+        Vector(origin.classes, origin.jar).foreach { file =>
+          intercept[RuntimeException] {
+            CozyDevelopmentArtifactOverlay.validateProjectOrigins(Vector(origin),
+              Vector(CozyDevelopmentArtifactOverlay.ClasspathEntry(file, Some(origin.module))), configuration)
+          }
+        }
+      }
+    }
+
+    "scope mapping participation without hiding a wrong requested revision" in {
+      Given("an unchanged native envelope with two mappings")
+      val origin = _project_origin("source")
+      val root = origin.classes.toPath.getParent
+      val first = CozyDevelopmentArtifactOverlay.Coordinate("example", "one_2.12", "1.0")
+      val second = first.copy(module = "two_2.12")
+      val mappings = Vector(first, second).map(coordinate => CozyDevelopmentArtifactOverlay.Mapping(
+        coordinate, coordinate.copy(version = "selected"), origin.jar.toPath, root.resolve("ivy.xml")))
+      val input = CozyDevelopmentArtifactOverlay.Input("consumer", "s", "selection", None,
+        root, root, root, None, root.resolve("result.json"), mappings, None)
+      When("a helper declares no selected modules and a consumer declares one wrong original revision")
+      val helper = CozyDevelopmentArtifactOverlay.consumerInput(input, Vector.empty, "2.12.20", "2.12")
+      val consumer = CozyDevelopmentArtifactOverlay.consumerInput(input,
+        Vector(ModuleID("example", "one_2.12", "wrong")), "2.12.20", "2.12")
+      Then("the helper has no mandatory mappings and the participating consumer still retains the mapping for validation")
+      helper.mappings shouldBe empty
+      consumer.mappings shouldBe Vector(mappings.head)
+      intercept[RuntimeException] {
+        CozyDevelopmentArtifactOverlay.validateSettings(consumer, Vector(ModuleID("example", "one_2.12", "wrong")),
+          Vector(ModuleID("example", "one_2.12", "selected")), Vector.empty, "2.12.20", "2.12")
+      }.getMessage should include ("exact original coordinate")
+    }
+
+    "bind the selected JAR to its resolver and reject copied and directory class collisions" in {
+      Given("an actual resolver origin and an admitted source directory with extra unpackaged classes")
+      val origin = _project_origin("source")
+      val root = origin.classes.toPath.getParent
+      val selectedjar = root.resolve("selected.jar")
+      val stream = new java.util.jar.JarOutputStream(Files.newOutputStream(selectedjar))
+      try {
+        stream.putNextEntry(new java.util.jar.JarEntry("example/Selected.class"))
+        stream.write(Array[Byte](4, 5, 6))
+        stream.closeEntry()
+      } finally stream.close()
+      val selected = CozyDevelopmentArtifactOverlay.Coordinate("example", "selected_2.12", "selected")
+      val mapping = CozyDevelopmentArtifactOverlay.Mapping(selected.copy(version = "1.0"), selected,
+        selectedjar, root.resolve("ivy.xml"))
+      val input = CozyDevelopmentArtifactOverlay.Input("consumer", "s", "selection", None,
+        root, root, root, None, root.resolve("result.json"), Vector(mapping), None)
+      val row = sbt.librarymanagement.ModuleReport(ModuleID("example", "selected_2.12", "selected"),
+        Vector(Artifact("selected_2.12") -> selectedjar.toFile), Vector.empty)
+      val report = UpdateReport(root.resolve("ivy.xml").toFile, Vector(sbt.librarymanagement.ConfigurationReport(
+        sbt.librarymanagement.ConfigRef("compile"), Vector(row), Vector.empty)),
+        sbt.librarymanagement.UpdateStats(0L, 0L, 0L, false), Map.empty)
+      val entry = CozyDevelopmentArtifactOverlay.ClasspathEntry(selectedjar.toFile, Some(selected))
+      When("the consumer uses one actual resolved JAR")
+      CozyDevelopmentArtifactOverlay.validateConsumerOrigins(input, report, Vector(entry), "Compile")
+      Then("an identical unreported copy and a duplicate both fail")
+      val copy = Files.copy(selectedjar, root.resolve("selected-copy.jar")).toFile
+      val copied = entry.copy(file = copy)
+      Vector(Vector(copied), Vector(entry, copied)).foreach { entries =>
+        intercept[RuntimeException](CozyDevelopmentArtifactOverlay.validateConsumerOrigins(input, report, entries, "Compile"))
+      }
+      When("a different JAR with disjoint classes claims the resolved selected module coordinate")
+      val additionaljar = root.resolve("selected-other.jar")
+      val additionalstream = new java.util.jar.JarOutputStream(Files.newOutputStream(additionaljar))
+      try {
+        additionalstream.putNextEntry(new java.util.jar.JarEntry("example/Other.class"))
+        additionalstream.write(Array[Byte](7, 8, 9))
+        additionalstream.closeEntry()
+      } finally additionalstream.close()
+      val additionalentry = CozyDevelopmentArtifactOverlay.ClasspathEntry(additionaljar.toFile, Some(selected))
+      Then("the actual resolved JAR cannot coexist with another origin for the same selected coordinate")
+      Vector("Compile", "Test", "Runtime").foreach { configuration =>
+        intercept[RuntimeException] {
+          CozyDevelopmentArtifactOverlay.validateConsumerOrigins(input, report, Vector(entry, additionalentry), configuration)
+        }.getMessage should include ("selected module attribution identifies another classpath origin")
+      }
+      When("an actual project classDirectory contains a selected class excluded by its packageBin")
+      val extra = origin.classes.toPath.resolve("example/Selected.class")
+      Files.createDirectories(extra.getParent)
+      Files.write(extra, Array[Byte](9))
+      val classes = CozyDevelopmentArtifactOverlay.ClasspathEntry(origin.classes, Some(origin.module))
+      Then("the affected classpath fails despite the approved directory path and disjoint package JAR")
+      intercept[RuntimeException] {
+        CozyDevelopmentArtifactOverlay.validateConsumerOrigins(input, report, Vector(entry, classes), "Test")
+      }.getMessage should include ("conflicting selected class origins")
+      When("a helper omits participation but its update report still contains the selected module")
+      Then("the declaration cannot hide that selected dependency")
+      intercept[RuntimeException] {
+        CozyDevelopmentArtifactOverlay.validateConsumerParticipation(input, input.copy(mappings = Vector.empty), report)
+      }.getMessage should include ("explicit participation")
+    }
+  }
+
   "The explicit artifact input" should {
     "coalesce only generator report rows with the same revision and canonical JARs" in {
       Given("repeated generator coordinates and two distinct resolved JARs")

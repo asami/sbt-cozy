@@ -117,6 +117,125 @@ final class CozyDevelopmentArtifactOverlayIntegrationSpec extends AnyWordSpec wi
   }
 
   "The enabled plugin" should {
+    "qualify declared consumer ProjectRefs through the unchanged native envelope" in {
+      Given("a scoped JAR producer, an external source project and a multi-project consumer with isolated lint rules")
+      val target = Paths.get("target").toAbsolutePath.normalize
+      Files.createDirectories(target)
+      val owner = Files.createTempDirectory(target, "overlay-consumer-projectrefs-").toRealPath()
+      val producer = Files.createDirectory(owner.resolve("producer"))
+      val consumer = Files.createDirectory(owner.resolve("consumer"))
+      val source = Files.createDirectory(owner.resolve("source"))
+      Files.createDirectory(owner.resolve("repo"))
+      Files.createDirectory(owner.resolve("stage"))
+      _setup(producer, """enablePlugins(org.goldenport.cozy.CozyDevelopmentArtifactsPlugin)
+organization := "example.overlay"
+name := "api"
+version := "1.0.0-SNAPSHOT"
+scalaVersion := "2.12.20"
+""")
+      _write(producer.resolve("src/main/scala/Api.scala"), "package example; object Api { val value: Int = 42 }\n")
+      val producerinput = owner.resolve("producer.json")
+      _write(producerinput, _input(producer, owner, "producer", "refs", "p", Vector.empty).noSpaces)
+      _run(producer, owner.resolve("producer.log"), Some(producerinput), "smDevelopmentArtifactPublish") shouldBe 0
+      _setup(source, """lazy val external = project.in(file(".")).settings(
+  organization := "example.source", name := "source", version := "1.0", scalaVersion := "2.12.20")
+""")
+      _write(source.resolve("src/main/scala/Source.scala"), "package example; object Source { val value: Int = 7 }\n")
+      val sourceuri = _quoted(source.toFile.toURI.toString)
+      val base = s"""import org.goldenport.cozy.CozyDevelopmentArtifactsPlugin
+import org.goldenport.cozy.CozyDevelopmentArtifactOverlay.{ProjectReference, Coordinate}
+import org.goldenport.cozy.CozyDevelopmentArtifactsPlugin.autoImport._
+lazy val ScalafixConfig = config("scalafix").hide
+lazy val sourceRef = ProjectRef(uri($sourceuri), "external")
+lazy val rules = project.in(file("rules")).settings(
+  organization := "example.rules", name := "rules", version := "1.0", scalaVersion := "2.12.20")
+lazy val helper = project.in(file("helper")).configs(ScalafixConfig)
+  .enablePlugins(CozyDevelopmentArtifactsPlugin).dependsOn(rules % ScalafixConfig).settings(
+    scalaVersion := "2.12.20",
+    cozyDevelopmentProjectReferences := Some(Seq(ProjectReference(
+      ProjectRef(thisProjectRef.value.build, "rules"), Coordinate("example.rules", "rules_2.12", "1.0"), "scalafix", "scalafix"))))
+lazy val root = project.in(file(".")).configs(ScalafixConfig)
+  .enablePlugins(CozyDevelopmentArtifactsPlugin).aggregate(helper)
+  .dependsOn(rules % ScalafixConfig, RootProject(uri($sourceuri)) % "compile->compile;runtime->runtime")
+  .settings(
+    scalaVersion := "2.12.20",
+    libraryDependencies += cozyDevelopmentDependency("example.overlay" %% "api" % "1.0.0-SNAPSHOT").value,
+    cozyDevelopmentModules := Seq("example.overlay" %% "api" % "1.0.0-SNAPSHOT"),
+    cozyDevelopmentProjectReferences := Some(Seq(
+      ProjectReference(ProjectRef(thisProjectRef.value.build, "rules"), Coordinate("example.rules", "rules_2.12", "1.0"), "scalafix", "scalafix"),
+      ProjectReference(sourceRef, Coordinate("example.source", "source_2.12", "1.0"), "compile->compile;runtime->runtime", "source"))),
+    Compile / dependencyClasspath := {
+      val classes = (sourceRef / Compile / classDirectory).value.getCanonicalFile
+      val archive = (sourceRef / Compile / packageBin).value
+      (Compile / dependencyClasspath).value.map(entry =>
+        if (entry.data.getCanonicalFile == classes) Attributed.blank(archive).put(moduleID.key,
+          ModuleID("example.source", "source_2.12", "1.0")) else entry)
+    })
+"""
+      _setup(consumer, base)
+      _write(consumer.resolve("rules/src/main/scala/Rule.scala"), "package lint; object Rule\n")
+      _write(consumer.resolve("helper/src/main/scala/Helper.scala"), "object Helper { val value = 1 }\n")
+      _write(consumer.resolve("src/main/scala/Use.scala"), "object Use { val value: Int = example.Api.value + example.Source.value }\n")
+      _write(consumer.resolve("src/test/scala/Check.scala"), "object Check { val value: Int = Use.value }\n")
+      val input = owner.resolve("consumer.json")
+      _write(input, _input(consumer, owner, "consumer", "refs", "p", Vector(_mapping(owner, "refs", "p"))).noSpaces)
+      When("the same native-shaped selection compiles and tests both participating and helper projects, then accesses Runtime")
+      _run(consumer, owner.resolve("admitted.log"), Some(input), ";test;show Runtime / dependencyClasspath") shouldBe 0
+      val admittedresult = Files.copy(owner.resolve("consumer-result.json"), owner.resolve("admitted-result.json"))
+      val result = io.circe.parser.parse(new String(Files.readAllBytes(admittedresult), StandardCharsets.UTF_8)).
+        fold(error => fail(error.message), identity)
+      val rows = result.hcursor.get[Vector[Json]]("results").fold(error => fail(error.message), identity)
+      Then("the selected JAR and exact source products are observed while rules stay isolated")
+      val rootrows = rows.filter(_.hcursor.get[String]("project").toOption.contains("root"))
+      rootrows.map(_.hcursor.get[String]("configuration").toOption.get).toSet shouldBe Set("Compile", "Runtime", "Test")
+      rootrows.foreach { row =>
+        val cursor = row.hcursor
+        cursor.get[Vector[Json]]("resolved").toOption.get.size shouldBe 1
+        val origins = cursor.get[Vector[Json]]("projectOrigins").toOption.get
+        origins.find(_.hcursor.get[String]("role").toOption.contains("scalafix")).get.hcursor.
+          get[Vector[String]]("origins").toOption.get shouldBe empty
+        val paths = origins.find(_.hcursor.get[String]("role").toOption.contains("source")).get.hcursor.
+          get[Vector[String]]("origins").toOption.get
+        paths.size shouldBe 1
+        if (cursor.get[String]("configuration").toOption.contains("Compile")) paths.head should endWith (".jar")
+        else paths.head should endWith ("classes")
+        if (cursor.get[String]("configuration").toOption.contains("Runtime"))
+          cursor.get[Vector[String]]("classpath").toOption.get should contain (
+            consumer.resolve("target/scala-2.12/classes").toString)
+      }
+      rows.exists(row => row.hcursor.get[String]("project").toOption.contains("helper") &&
+        row.hcursor.get[Vector[Json]]("resolved").toOption.contains(Vector.empty)) shouldBe true
+      When("declarations, actual mappings or actual product origins disagree")
+      val cases = Vector(
+        "undeclared" -> "root / cozyDevelopmentProjectReferences := Some(Seq.empty)\n",
+        "no-opt-in" -> "root / cozyDevelopmentProjectReferences := None\n",
+        "wrong-build" -> "root / cozyDevelopmentProjectReferences ~= (_.map(_.map(d => if (d.role == \"source\") d.copy(reference = ProjectRef(thisProjectRef.value.build, \"external\")) else d)))\n",
+        "wrong-config" -> "root / cozyDevelopmentProjectReferences ~= (_.map(_.map(d => if (d.role == \"source\") d.copy(configuration = \"test->test\") else d)))\n",
+        "wrong-coordinate" -> "root / cozyDevelopmentProjectReferences ~= (_.map(_.map(d => if (d.role == \"source\") d.copy(module = d.module.copy(version = \"other\")) else d)))\n",
+        "missing-selected" -> "root / Compile / dependencyClasspath ~= (_.filterNot(_.get(moduleID.key).exists(_.organization == \"example.overlay\")))\n",
+        "duplicate-source" -> "root / Compile / dependencyClasspath += Attributed.blank((sourceRef / Compile / classDirectory).value)\n",
+        "leaking-rules" -> "root / Compile / dependencyClasspath += Attributed.blank((rules / Compile / packageBin).value)\n",
+        "runtime-missing-selected" -> "root / Runtime / externalDependencyClasspath ~= (_.filterNot(_.get(moduleID.key).exists(_.organization == \"example.overlay\")))\n",
+        "runtime-duplicate-source" -> "root / Runtime / internalDependencyClasspath += Attributed.blank((sourceRef / Compile / packageBin).value)\n",
+        "runtime-leaking-rules" -> "root / Runtime / internalDependencyClasspath += Attributed.blank((rules / Compile / packageBin).value)\n",
+        "copied-source" -> "root / Compile / dependencyClasspath := { val archive = (sourceRef / Compile / packageBin).value; val copy = target.value / \"source-copy.jar\"; IO.copyFile(archive, copy); (Compile / dependencyClasspath).value.map(e => if (e.data == archive) Attributed.blank(copy).put(moduleID.key, ModuleID(\"example.source\", \"source_2.12\", \"1.0\")) else e) }\n")
+      Then("each incompatible candidate fails through the normal plugin checks")
+      cases.foreach { case (name, settings) =>
+        val adjusted = if (name == "wrong-build") settings.replace("thisProjectRef.value.build", "uri(" + _quoted(consumer.toFile.toURI.toString) + ")") else settings
+        _write(consumer.resolve("build.sbt"), base + "\n" + adjusted)
+        val log = owner.resolve(name + ".log")
+        withClue("fixture " + name + " log " + log) {
+          val task = if (name.startsWith("runtime-")) "show Runtime / dependencyClasspath" else "compile"
+          _run(consumer, log, Some(input), task) should not be 0
+          new String(Files.readAllBytes(log), StandardCharsets.UTF_8) should include ("[sbt-cozy artifact]")
+        }
+      }
+      When("the selection property is removed")
+      _write(consumer.resolve("build.sbt"), base)
+      Then("the helper's ordinary source compilation remains available without artifact selection")
+      _run(consumer, owner.resolve("unselected-helper.log"), None, "helper/compile") shouldBe 0
+    }
+
     "generate and compile against real selected generator and CNCF publications across fresh selections" in {
       Given("actual published Cozy, SimpleModeler and CNCF roots and a private two-batch producer")
       val owner = Files.createTempDirectory("cozy-overlay-real-generation").toRealPath()

@@ -78,9 +78,10 @@ Every declared mapping must occur in the actual graph and selected Compile/Test
 classpath. No transitive mapping is injected as a direct dependency. Reports
 must identify actual project, configuration, resolved coordinates, classpath
 origins and outcomes; cached copies are acceptable when attributable to the
-selected immutable JAR. Unsupported project references, sbt-plugin/meta-build
+selected immutable JAR. Undeclared project references, sbt-plugin/meta-build
 mappings and unmanaged JARs are rejected. The generator resolution report
-preserves its ordinary and classified artifacts as distinct identities. Builds that replace the plugin validation tasks or compile/test wrappers are unsupported. The initial scope is ordinary JVM
+preserves its ordinary and classified artifacts as distinct identities. Builds that replace the plugin validation tasks, compile/test wrappers or
+Runtime dependency-classpath wrapper are unsupported. The initial scope is ordinary JVM
 libraries and Scala-cross modules.
 
 The fixed `smDevelopmentArtifactPublish` task compiles and packages the producer
@@ -170,6 +171,100 @@ checks, independent review, commit and normal local plugin publication are
 required before delivery; the contract description is not evidence they passed.
 
 ## Qualification
+
+### Consumer ProjectRefs
+
+A consumer that already depends on a rules project or an explicitly selected
+source project can retain those references by declaring
+`cozyDevelopmentProjectReferences` in that project's build settings. This
+contract uses the existing native v1/v2 input and its immutable mappings; it
+does not require another envelope field. Its default `None` retains the
+standalone consumer checks, producer checks and ordinary no-selection behavior.
+
+`Some(references)` enables scoped consumer admission. Each `ProjectReference`
+binds the resolved SBT `ProjectRef` (canonical build URI and project ID), exact
+Scala-cross `Coordinate`, original configuration mapping string and role. The
+declarations must match all actual direct project references once each. A
+different build, project, configuration, role or coordinate fails. External
+`RootProject` dependencies are checked using the actual project ID to which
+SBT resolved them, rather than treating every external root as the same project.
+
+The `scalafix` role accepts only the isolated `scalafix` configuration, spelled
+`scalafix` or `scalafix->compile` to match the authored dependency. The `source`
+role requires both `compile->compile` and `runtime->runtime`, with no additional
+mapping. These are the two supported roles. The rules product must be absent
+from Compile, Test and Runtime. A source project must occur exactly once in each
+of those affected classpaths, as either its actual Compile `classDirectory` or
+its actual Compile `packageBin` JAR. This permits a consumer to replace the
+source class directory with that exact attributed package JAR in Compile while
+Test and Runtime retain the source classes.
+
+For an opted-in project, `cozyDevelopmentModules` also identifies which native
+selection mappings participate in that project. Each participating original
+coordinate must be exact and its selected JAR must resolve and occur in the
+affected classpaths. A helper project may declare no participating modules;
+its report must then contain none of the selected modules. Opting out of a
+module declaration cannot hide a selected dependency that actually resolved.
+
+For example, a build with a same-build rules project and a registered external
+source project can declare their existing dependencies as follows. The source
+URI, resolved project ID and coordinates must be those of the selected build.
+
+```scala
+import org.goldenport.cozy.CozyDevelopmentArtifactsPlugin.autoImport._
+import org.goldenport.cozy.CozyDevelopmentArtifactOverlay.{ProjectReference, Coordinate}
+
+// Inside the consumer project's settings:
+cozyDevelopmentProjectReferences := Some(Seq(
+  ProjectReference(ProjectRef(thisProjectRef.value.build, "scalaLintRules"),
+    Coordinate("org.simplemodeling", "scala-lint-rules_2.13", "0.1.0-SNAPSHOT"),
+    "scalafix", "scalafix"),
+  ProjectReference(registeredCncfProjectRef,
+    Coordinate("org.goldenport", "goldenport-cncf_3", "0.5.6-SNAPSHOT"),
+    "compile->compile;runtime->runtime", "source")
+))
+```
+
+Admission does not add or rewrite `.dependsOn`, dependency mappings, or
+classpath tasks. Every opted-in project supplies its own declarations, including
+helper projects enabled by a shared plugin. A project with no references can
+use `Some(Seq.empty)` while retaining explicit selected-module participation.
+
+The plugin obtains the actual referenced project's module identity, class
+directory and package JAR through SBT tasks. It checks canonical classpath
+locations and module attribution, rejects unmanaged JARs, undeclared project
+directories, copied or managed substitutes, missing products, both source
+representations and repeated origins. Selected JAR bytes must correspond to
+exactly one actual UpdateReport origin. Class inventories from both JARs and
+actual directories detect overlapping selected or project classes, including
+directory entries omitted by a package task. Java module descriptors and
+multi-release metadata under `META-INF` do not identify the application's
+class owner. The consumer's own Compile class directory remains available to
+its inherited configurations.
+
+Successful opted-in Compile and Test operations retain their ordinary
+`resolved` and `classpath` rows and add `projectOrigins` when references are
+declared. Each origin records build, project, role, mapping, module, observed
+class directory and package JAR, and actual participating paths. Compile checks
+and records its own dependency classpath independently. Runtime checks and
+records its dependency classpath when the normal `Runtime / dependencyClasspath`
+task is accessed, after its ordinary Compile products are available. Compile
+does not request Runtime, because Runtime can depend on those Compile products.
+The Runtime wrapper applies only to explicitly opted-in consumers and permits
+the consumer's actual Compile class directory. A rules origin has no
+participating application path. The result shape is unchanged for a standalone
+consumer without project origin rows.
+
+`CozyDevelopmentArtifactOverlaySpec` specifies scoped participation, exact
+source products, isolated rules, resolver provenance and conflicting directory
+inventories. `CozyDevelopmentArtifactOverlayIntegrationSpec` supplies a native
+envelope to a real multi-project fixture with an external `RootProject`, a
+helper without selected modules and a Compile package-JAR substitution. It
+specifies normal Compile and Test followed by Runtime access, successful
+Compile/Test/Runtime evidence and rejection of mismatched
+declarations, missing selected JARs, copied or duplicate source products and
+leaking rule products. Executable results, independent review, commit and local
+publication remain required for qualification.
 
 Executable specifications must cover schema and value validation as well as
 actual producer publication and consumer compilation through the enabled plugin.

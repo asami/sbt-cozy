@@ -24,6 +24,9 @@ object CozyDevelopmentArtifactOverlay {
     mappings: Vector[Mapping])
   final case class GeneratorResolution(modules: Vector[Json], edges: Vector[Json], classpath: Vector[File],
     resolvedArtifacts: Vector[Json], resolutionV3: Json = Json.Null)
+  final case class ProjectReference(reference: ProjectRef, module: Coordinate, configuration: String, role: String)
+  final case class ProjectOrigin(declaration: ProjectReference, module: Coordinate, rawModule: Coordinate, classes: File, jar: File)
+  final case class ClasspathEntry(file: File, module: Option[Coordinate])
   final case class Input(kind: String, scope: String, selection: String, publication: Option[String],
     buildroot: Path, ownerroot: Path, repository: Path, staging: Option[Path], result: Path,
     mappings: Vector[Mapping], producer: Option[Producer], owner: String = "",
@@ -926,6 +929,132 @@ object CozyDevelopmentArtifactOverlay {
   def validateGenerationPaths(input: Input, paths: Seq[File]): Unit =
     paths.foreach(file => _within(input.buildroot, file.toPath.toAbsolutePath.normalize))
 
+  /** Explicit build declarations scope the unchanged native selection to this consumer. */
+  def consumerInput(input: Input, expected: Seq[ModuleID], scalaVersion: String, scalaBinaryVersion: String): Input = {
+    val coordinates = expected.map { module =>
+      val name = CrossVersion(module.crossVersion, scalaVersion, scalaBinaryVersion).map(_(module.name)).getOrElse(module.name)
+      Coordinate(module.organization, name, module.revision)
+    }
+    input.copy(mappings = input.mappings.filter(mapping => coordinates.exists(coordinate =>
+      coordinate.organization == mapping.requested.organization && coordinate.module == mapping.requested.module)))
+  }
+
+  def validateConsumerParticipation(input: Input, scoped: Input, report: UpdateReport): Unit = {
+    val modules = report.configurations.flatMap(_.modules).filterNot(_.evicted).map(_.module)
+    input.mappings.filterNot(scoped.mappings.contains).foreach { mapping =>
+      if (modules.exists(module => module.organization == mapping.selected.organization && module.name == mapping.selected.module))
+        _fail("resolved selected module lacks this consumer's explicit participation: " + mapping.selected)
+    }
+  }
+
+  def validateProjectReferences(project: ResolvedProject, declarations: Seq[ProjectReference]): Unit = {
+    if (declarations.map(_.reference).distinct.size != declarations.size)
+      _fail("duplicate declared consumer project reference")
+    declarations.foreach { declaration =>
+      val uri = declaration.reference.build
+      if (uri.getScheme != "file" || Option(uri.getQuery).nonEmpty || Option(uri.getFragment).nonEmpty ||
+        !new File(uri).isDirectory || new File(uri).getCanonicalFile.toURI != uri)
+        _fail("project reference requires its canonical build URI: " + uri)
+      val mappings = declaration.configuration.split(";", -1).toVector
+      val allowed = declaration.role match {
+        case "scalafix" => mappings == Vector("scalafix") || mappings == Vector("scalafix->compile")
+        case "source" => mappings.size == 2 && mappings.toSet == Set("compile->compile", "runtime->runtime")
+        case _ => false
+      }
+      if (!allowed) _fail("unsupported consumer project configuration or role: " + declaration)
+    }
+    val actual = project.dependencies.map(dependency => dependency.project -> dependency.configuration)
+    val expected = declarations.map(declaration => declaration.reference -> Some(declaration.configuration))
+    if (actual.size != expected.size || actual.toSet != expected.toSet)
+      _fail("consumer project references differ from their declared build, project or configuration: " + project.id)
+  }
+
+  private def _class_names(file: File): Set[String] = {
+    import scala.collection.JavaConverters._
+    def _relevant_(name: String): Boolean =
+      name.endsWith(".class") && name != "module-info.class" && !name.startsWith("META-INF/")
+    if (file.isDirectory) {
+      val root = file.toPath
+      val stream = Files.walk(root)
+      try stream.iterator().asScala.filter(Files.isRegularFile(_)).map(path =>
+        root.relativize(path).toString.replace('\\', '/')).filter(_relevant_).toSet
+      finally stream.close()
+    } else {
+      val jar = new java.util.jar.JarFile(file)
+      try jar.entries().asScala.map(_.getName).filter(_relevant_).toSet
+      finally jar.close()
+    }
+  }
+
+  def validateConsumerOrigins(input: Input, report: UpdateReport, classpath: Seq[ClasspathEntry], configuration: String): Unit = {
+    val paths = classpath.map(_.file.getCanonicalFile)
+    if (paths.distinct.size != paths.size) _fail("duplicate classpath origin in " + configuration)
+    input.mappings.foreach { mapping =>
+      val classes = _class_names(mapping.jar.toFile)
+      val jars = classpath.filter(entry => entry.file.isFile && entry.file.getName.endsWith(".jar"))
+      val selected = jars.filter(entry => java.util.Arrays.equals(Files.readAllBytes(entry.file.toPath), Files.readAllBytes(mapping.jar)))
+      if (selected.size != 1) _fail("selected JAR is absent or duplicated on " + configuration + " classpath: " + mapping.selected)
+      if (selected.head.module.exists(_ != mapping.selected))
+        _fail("selected JAR attribution conflicts with its resolved coordinate in " + configuration)
+      val resolved = report.configurations.flatMap(_.modules).filterNot(_.evicted).filter(row =>
+        row.module.organization == mapping.selected.organization && row.module.name == mapping.selected.module &&
+          row.module.revision == mapping.selected.version).flatMap(_.artifacts.map(_._2)).map(_.getCanonicalFile).toSet
+      if (!resolved.contains(selected.head.file.getCanonicalFile))
+        _fail("selected JAR is not an actual resolved origin in " + configuration + ": " + mapping.selected)
+      val selectedorigin = selected.head.file.getCanonicalFile
+      if (classpath.exists(entry => entry.module.contains(mapping.selected) && entry.file.getCanonicalFile != selectedorigin))
+        _fail("selected module attribution identifies another classpath origin in " + configuration + ": " + mapping.selected)
+      val products = classpath.filter(entry => entry.file.isDirectory ||
+        (entry.file.isFile && entry.file.getName.endsWith(".jar")))
+      val matching = products.filter(entry => _class_names(entry.file).exists(classes.contains))
+      if (classes.nonEmpty && matching.size != 1)
+        _fail("conflicting selected class origins in " + configuration + ": " + mapping.selected)
+    }
+  }
+
+  def validateProjectOrigins(origins: Seq[ProjectOrigin], classpath: Seq[ClasspathEntry], configuration: String,
+    ownProducts: Seq[File] = Vector.empty): Vector[Json] = {
+    def _canonical_(file: File): File = file.getCanonicalFile
+    val paths = classpath.map(entry => _canonical_(entry.file))
+    if (paths.distinct.size != paths.size) _fail("duplicate classpath origin in " + configuration)
+    val admitted = origins.filter(_.declaration.role == "source").map(origin => _canonical_(origin.classes)).toSet ++
+      ownProducts.map(_canonical_)
+    if (classpath.exists(entry => entry.file.isDirectory && !admitted.contains(_canonical_(entry.file))))
+      _fail("undeclared project class directory in " + configuration)
+    if (origins.map(origin => (origin.module.organization, origin.module.module)).distinct.size != origins.size)
+      _fail("conflicting declared project modules")
+    origins.map { origin =>
+      val declaration = origin.declaration
+      if (origin.module != declaration.module) _fail("project module differs from its declared coordinate: " + declaration.reference)
+      val coordinates = Vector(origin.module, origin.rawModule)
+      val classes = _canonical_(origin.classes)
+      val jar = _canonical_(origin.jar)
+      if (!classes.isDirectory || !jar.isFile) _fail("project products are unavailable: " + declaration.reference)
+      val names = _class_names(jar) ++ _class_names(classes)
+      val related = classpath.filter { entry =>
+        val path = _canonical_(entry.file)
+        path == classes || path == jar || entry.module.exists(module => coordinates.exists(coordinate =>
+          module.organization == coordinate.organization && module.module == coordinate.module)) ||
+          (entry.file.isDirectory && _class_names(entry.file).exists(names.contains)) ||
+          (entry.file.isFile && entry.file.getName.endsWith(".jar") &&
+            (java.util.Arrays.equals(Files.readAllBytes(entry.file.toPath), Files.readAllBytes(jar.toPath)) ||
+              _class_names(entry.file).exists(names.contains)))
+      }
+      val expected = if (declaration.role == "source") 1 else 0
+      if (related.size != expected) _fail("missing, duplicate or leaking project origin in " + configuration + ": " + declaration.reference)
+      related.foreach { entry =>
+        val path = _canonical_(entry.file)
+        if ((path != classes && path != jar) || entry.module.exists(module => !coordinates.contains(module)))
+          _fail("conflicting project origin in " + configuration + ": " + declaration.reference)
+      }
+      Json.obj("build" -> Json.fromString(declaration.reference.build.toString),
+        "project" -> Json.fromString(declaration.reference.project), "role" -> Json.fromString(declaration.role),
+        "mapping" -> Json.fromString(declaration.configuration), "module" -> _coordinate_json(origin.module),
+        "classes" -> Json.fromString(classes.toString), "jar" -> Json.fromString(jar.toString),
+        "origins" -> Json.arr(related.map(entry => Json.fromString(_canonical_(entry.file).toString)): _*))
+    }.toVector
+  }
+
   def validateClasspath(input: Input, report: UpdateReport, classpath: Seq[File], configuration: String): Unit = {
     _resolved(input, report)
     input.mappings.foreach { mapping =>
@@ -939,7 +1068,7 @@ object CozyDevelopmentArtifactOverlay {
   }
 
   def record(input: Input, report: UpdateReport, classpath: Seq[File], project: String,
-    configuration: String): Unit = synchronized {
+    configuration: String, projectOrigins: Vector[Json] = Vector.empty): Unit = synchronized {
     val actual = _resolved(input, report)
     val previous = if (Files.isRegularFile(input.result, LinkOption.NOFOLLOW_LINKS)) {
       val json = parse(new String(Files.readAllBytes(input.result), StandardCharsets.UTF_8)).
@@ -953,7 +1082,8 @@ object CozyDevelopmentArtifactOverlay {
     val entry = Json.obj("project" -> Json.fromString(project),
       "configuration" -> Json.fromString(configuration), "outcome" -> Json.fromString("success"),
       "classpath" -> Json.arr(classpath.map(file => Json.fromString(file.getAbsolutePath)): _*),
-      "resolved" -> Json.arr(actual: _*))
+      "resolved" -> Json.arr(actual: _*)).deepMerge(
+        if (projectOrigins.isEmpty) Json.obj() else Json.obj("projectOrigins" -> Json.arr(projectOrigins: _*)))
     val retained = prior.filterNot { value =>
       val cursor = value.hcursor
       cursor.get[String]("project").toOption.contains(project) &&
