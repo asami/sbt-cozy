@@ -9,7 +9,8 @@ import sbt._
 
 /*
  * @since   Jul. 12, 2026
- * @version Aug. 22, 2026
+ *  version Aug. 22, 2026
+ * @version Nov. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 final class CarDependency private (
@@ -42,13 +43,13 @@ private[cozy] object CarDependencyResolver {
   def resolve(
     dependency: CarDependency,
     repositories: Seq[String],
-    cachedir: File
+    cachedir: File,
+    scopedRepository: Option[File] = None
   ): File = {
     val coordinate = CarComponentIdentityAdapter._require_release(dependency)
+    val scoped = scopedRepository.map(root => root / coordinate._car_repository_relative_path).filter(_.isFile)
     val cached = cachedir / coordinate._car_cache_relative_path
-    if (cached.isFile)
-      cached
-    else
+    scoped.orElse(Option(cached).filter(_.isFile)).getOrElse {
       repositories.iterator.map { repository =>
         _resolve_repository(repository, coordinate, cachedir)
       }.collectFirst { case Some(resolved) => resolved }.getOrElse {
@@ -56,6 +57,7 @@ private[cozy] object CarDependencyResolver {
           s"[sbt-cozy] CAR dependency not found: ${coordinate._dependency_key}; searched ${repositories.mkString(", ")}"
         )
       }
+    }
   }
 
   private def _resolve_repository(

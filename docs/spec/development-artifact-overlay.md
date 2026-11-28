@@ -273,3 +273,28 @@ direct and transitive selection, project setting precedence, scope and consumer
 isolation, incomplete and existing publication, cross-module coordinates, JAR
 origin and nonpollution of shared local Ivy artifacts. A process exit alone is
 not publication or resolution evidence.
+
+## Phase-private CAR producer
+
+The same native `ScopedPublish` operation can select a CAR producer through the
+`sbt-cozy.development-car.v1` adapter in the CNCF producer envelope. Use the
+existing outer repository and staging fields. The repository is the
+`repository` directory of the selected private Cozy warehouse. Staging retains
+the admitted input and the execution result. The adapter supplies the canonical
+`buildRoot` and `ownerRoot`, the CAR `coordinate` as organization, module and
+version, and the absolute `resultFile` in staging.
+
+`smDevelopmentArtifactPublish` dispatches this selection to Cozy's local CAR
+publication. The producer must be a Cozy CAR project with the selected SNAPSHOT
+coordinate. CAR resolution checks the selected warehouse before the ordinary
+build cache and configured repositories, so a producer uses a previously
+published dependency in the Phase warehouse even when the ordinary cache
+contains that coordinate. The archive
+and catalog use Cozy's usual layout in the selected warehouse. A successful
+publication writes a `sbt-cozy.development-car-publication.v1` result with the
+scope, owner, selection, publication, coordinate, actual archive and byte count.
+
+The workflow owns the Phase decision and admission for the destination and
+dependencies. CNCF continues to authorize and execute the typed operation.
+Existing JAR selections and ordinary CAR publication keep their existing
+dispatch and warehouse configuration.

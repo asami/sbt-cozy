@@ -6,14 +6,14 @@ import sbt.Keys._
 /*
  * Explicit opt-in for task-private development artifact selection.
  * @since   Nov. 12, 2026
- * @version Nov. 19, 2026
+ * @version Nov. 27, 2026
  */
 object CozyDevelopmentArtifactsPlugin extends AutoPlugin {
   object autoImport {
     val cozyDevelopmentModules = settingKey[Seq[ModuleID]]("Original direct and transitive modules expected by the development selection")
     val cozyDevelopmentProjectReferences = settingKey[Option[Seq[CozyDevelopmentArtifactOverlay.ProjectReference]]](
       "Explicit consumer ProjectRefs and configurations; None retains standalone selection semantics")
-    val smDevelopmentArtifactPublish = taskKey[File]("Publish the explicitly selected development artifact to its private Ivy repository")
+    val smDevelopmentArtifactPublish = taskKey[File]("Publish the explicitly selected development artifact to its private artifact repository")
 
     def cozyDevelopmentDependency(module: ModuleID): Def.Initialize[ModuleID] = Def.setting {
       val input = _selection.value
@@ -25,7 +25,14 @@ object CozyDevelopmentArtifactsPlugin extends AutoPlugin {
   }
   import autoImport._
 
-  private val _selection = SettingKey[Option[CozyDevelopmentArtifactOverlay.Input]]("cozyDevelopmentSelection", "Explicit development artifact input")
+  private val _scoped_selection =
+    SettingKey[Option[CozyDevelopmentArtifactOverlay.ScopedSelection]]("cozyScopedArtifactSelection", "Exact scoped artifact input")
+  private[cozy] val _selection =
+    SettingKey[Option[CozyDevelopmentArtifactOverlay.Input]]("cozyDevelopmentSelection", "Explicit development JAR input")
+  private[cozy] val _car_selection =
+    SettingKey[Option[CozyDevelopmentArtifactOverlay.CarSelection]]("cozyScopedCarSelection", "Explicit scoped CAR producer input")
+  private[cozy] val _publish_scoped_car =
+    TaskKey[File]("cozyPublishScopedCar", "Publish CAR to the selected private warehouse")
   private val _checkcompile = TaskKey[Unit]("cozyDevelopmentCheckCompile", "Validate effective Compile selection before compilation")
   private val _checktest = TaskKey[Unit]("cozyDevelopmentCheckTest", "Validate effective Test selection before test execution")
   private val _projectorigins = TaskKey[Vector[CozyDevelopmentArtifactOverlay.ProjectOrigin]](
@@ -85,14 +92,18 @@ object CozyDevelopmentArtifactsPlugin extends AutoPlugin {
   override lazy val projectSettings: Seq[Def.Setting[_]] = Seq(
     cozyDevelopmentModules := Seq.empty,
     cozyDevelopmentProjectReferences := None,
-    _selection := {
+    _scoped_selection := {
       val root = (LocalRootProject / baseDirectory).value
       sys.props.get("sm.artifact.selection").map { path =>
-        val input = CozyDevelopmentArtifactOverlay.read(file(path), root)
-        java.nio.file.Files.deleteIfExists(input.result)
-        input
+        CozyDevelopmentArtifactOverlay.readSelection(file(path), root)
       }
     },
+    _selection := _scoped_selection.value.collect { case CozyDevelopmentArtifactOverlay.JarSelection(input) =>
+      java.nio.file.Files.deleteIfExists(input.result)
+      input
+    },
+    _car_selection := _scoped_selection.value.collect { case input: CozyDevelopmentArtifactOverlay.CarSelection => input },
+    _publish_scoped_car := sys.error("Scoped CAR publication requires an admitted Cozy CAR producer"),
     resolvers ++= _selection.value.toSeq.map(input =>
       Resolver.file("sm-artifact-" + input.scope, input.repository.toFile)(Resolver.ivyStylePatterns)),
     dependencyOverrides ++= _selection.value.toSeq.flatMap(_.mappings.map(mapping =>
@@ -241,40 +252,45 @@ object CozyDevelopmentArtifactsPlugin extends AutoPlugin {
         thisProject.value.id, "Test", _projectorigins.value, Vector((Compile / classDirectory).value))
     },
     smDevelopmentArtifactPublish := Def.taskDyn {
-      val input = _selection.value.getOrElse(sys.error("smDevelopmentArtifactPublish requires sm.artifact.selection"))
-      val build = thisProjectRef.value.build
-      if (input.producers.nonEmpty) {
-        val tasks = input.producers.map { declared =>
-          val ref = ProjectRef(build, declared.project)
-          Def.task {
-            val project = (ref / projectID).value
-            val structure = (ref / thisProject).value
-            val fullversion = (ref / scalaVersion).value
-            val binaryversion = (ref / scalaBinaryVersion).value
-            val crossname = CrossVersion(project.crossVersion, fullversion, binaryversion)
-            val modulename = crossname.fold(project.name)(_(project.name))
-            _check_project_references(input, structure, build)
-            CozyDevelopmentArtifactOverlay.BatchMember(declared.producer, (ref / Compile / packageBin).value,
-              (ref / makeIvyXml).value, project.organization, modulename, project.revision, (ref / update).value,
-              (ref / packagedArtifacts).value.toVector, crossname)
-          }
-        }
-        val empty: Def.Initialize[Task[Vector[CozyDevelopmentArtifactOverlay.BatchMember]]] =
-          Def.task { Vector.empty[CozyDevelopmentArtifactOverlay.BatchMember] }
-        val joined = tasks.foldLeft(empty) { (acc, task) =>
-          Def.task { acc.value :+ task.value }
-        }
-        Def.task {
-          val members = joined.value
-          CozyDevelopmentArtifactOverlay.publishBatch(input, members).head
-        }
-      } else Def.task {
-        val project = projectID.value
-        val modulename = CrossVersion(project.crossVersion, scalaVersion.value, scalaBinaryVersion.value).
-          map(_(project.name)).getOrElse(project.name)
-        CozyDevelopmentArtifactOverlay.publish(input, (Compile / packageBin).value, makeIvyXml.value,
-          project.organization, modulename, project.revision, update.value)
-      }
+      if (_car_selection.value.nonEmpty) Def.task { _publish_scoped_car.value }
+      else _publish_jar
     }.value
   )
+
+  private def _publish_jar: Def.Initialize[Task[File]] = Def.taskDyn {
+    val input = _selection.value.getOrElse(sys.error("smDevelopmentArtifactPublish requires sm.artifact.selection"))
+    val build = thisProjectRef.value.build
+    if (input.producers.nonEmpty) {
+      val tasks = input.producers.map { declared =>
+        val ref = ProjectRef(build, declared.project)
+        Def.task {
+          val project = (ref / projectID).value
+          val structure = (ref / thisProject).value
+          val fullversion = (ref / scalaVersion).value
+          val binaryversion = (ref / scalaBinaryVersion).value
+          val crossname = CrossVersion(project.crossVersion, fullversion, binaryversion)
+          val modulename = crossname.fold(project.name)(_(project.name))
+          _check_project_references(input, structure, build)
+          CozyDevelopmentArtifactOverlay.BatchMember(declared.producer, (ref / Compile / packageBin).value,
+            (ref / makeIvyXml).value, project.organization, modulename, project.revision, (ref / update).value,
+            (ref / packagedArtifacts).value.toVector, crossname)
+        }
+      }
+      val empty: Def.Initialize[Task[Vector[CozyDevelopmentArtifactOverlay.BatchMember]]] =
+        Def.task { Vector.empty[CozyDevelopmentArtifactOverlay.BatchMember] }
+      val joined = tasks.foldLeft(empty) { (acc, task) =>
+        Def.task { acc.value :+ task.value }
+      }
+      Def.task {
+        val members = joined.value
+        CozyDevelopmentArtifactOverlay.publishBatch(input, members).head
+      }
+    } else Def.task {
+      val project = projectID.value
+      val modulename = CrossVersion(project.crossVersion, scalaVersion.value, scalaBinaryVersion.value).
+        map(_(project.name)).getOrElse(project.name)
+      CozyDevelopmentArtifactOverlay.publish(input, (Compile / packageBin).value, makeIvyXml.value,
+        project.organization, modulename, project.revision, update.value)
+    }
+  }
 }

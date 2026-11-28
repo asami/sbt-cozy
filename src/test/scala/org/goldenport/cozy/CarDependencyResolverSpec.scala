@@ -14,7 +14,8 @@ import sbt._
 /*
  * @since   Jul. 12, 2026
  *  version Aug. 22, 2026
- * @version Sep. 28, 2026
+ *  version Sep. 28, 2026
+ * @version Nov. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 final class CarDependencyResolverSpec extends AnyWordSpec with Matchers with GivenWhenThen {
@@ -243,6 +244,27 @@ final class CarDependencyResolverSpec extends AnyWordSpec with Matchers with Giv
           } finally {
             server.stop(0)
           }
+        }
+      }
+
+      "resolve a present Phase-private SNAPSHOT before an ordinary cached CAR" in {
+        Given("a nested provider archive and an ordinary cached archive at the same coordinate")
+        _with_temp_dir("sbt-cozy-phase-private-car") { directory =>
+          val dependency = CarDependency(_namespace, "Shared", "0.6.0-SNAPSHOT")
+          val repository = directory / "phase" / "repository" / "car"
+          val cache = directory / "cache"
+          val selected = _write(repository / _snapshot_path, "phase")
+          val cached = _write(cache / _snapshot_path, "ordinary")
+
+          When("a build with the Phase warehouse and an ordinary build both resolve the dependency")
+          val scoped = CarDependencyResolver.resolve(dependency, Seq.empty, cache, Some(repository))
+          val ordinary = CarDependencyResolver.resolve(dependency, Seq.empty, cache)
+
+          Then("the scoped build sees the producer archive and leaves the ordinary cache available")
+          scoped.getCanonicalFile shouldBe selected.getCanonicalFile
+          ordinary.getCanonicalFile shouldBe cached.getCanonicalFile
+          IO.read(scoped) shouldBe "phase"
+          IO.read(ordinary) shouldBe "ordinary"
         }
       }
 

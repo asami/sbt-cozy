@@ -2,7 +2,7 @@ package org.goldenport.cozy
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, LinkOption, Path, Paths, StandardCopyOption}
+import java.nio.file.{Files, LinkOption, Path, Paths, StandardCopyOption, StandardOpenOption}
 import io.circe.{HCursor, Json}
 import io.circe.parser.parse
 import sbt._
@@ -10,7 +10,7 @@ import sbt.Keys._
 
 /*
  * @since   Nov. 12, 2026
- * @version Nov. 19, 2026
+ * @version Nov. 27, 2026
  */
 object CozyDevelopmentArtifactOverlay {
   final case class Coordinate(organization: String, module: String, version: String)
@@ -32,6 +32,14 @@ object CozyDevelopmentArtifactOverlay {
     mappings: Vector[Mapping], producer: Option[Producer], owner: String = "",
     producers: Vector[BatchProducer] = Vector.empty, generator: Option[GeneratorSelection] = None)
 
+  private[cozy] sealed trait ScopedSelection
+  private[cozy] final case class JarSelection(input: Input) extends ScopedSelection
+  private[cozy] final case class CarSelection(scope: String, owner: String, selection: String, publication: String,
+    repository: Path, result: Path, coordinate: Coordinate) extends ScopedSelection {
+    def warehouse: File = repository.getParent.toFile
+  }
+
+  private val _car_schema = "sbt-cozy.development-car.v1"
   private val _id = "[A-Za-z0-9._-]{1,128}".r
   private val _segment = "[A-Za-z0-9][A-Za-z0-9._-]{0,255}".r
   private def _fail(message: String): Nothing = sys.error("[sbt-cozy artifact] " + message)
@@ -215,7 +223,12 @@ object CozyDevelopmentArtifactOverlay {
     }
   }
 
-  def read(file: File, buildRoot: File): Input = {
+  def read(file: File, buildRoot: File): Input = readSelection(file, buildRoot) match {
+    case JarSelection(input) => input
+    case _: CarSelection => _fail("JAR selection required")
+  }
+
+  private[cozy] def readSelection(file: File, buildRoot: File): ScopedSelection = {
     val path = file.toPath.toAbsolutePath.normalize
     if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > 65536)
       _fail("input must be a regular file of at most 64 KiB")
@@ -229,6 +242,69 @@ object CozyDevelopmentArtifactOverlay {
     val selection = _identity(_string(cursor, "selection"))
     val adapter = _object(cursor, "cozyArtifact")
     val schema = _string(adapter, "schema")
+    if (schema == _car_schema) _read_car(cursor, adapter, path, buildRoot)
+    else JarSelection(_read_jar(cursor, adapter, path, buildRoot, kind, scope, selection, schema))
+  }
+
+  private def _read_car(cursor: HCursor, adapter: HCursor, path: Path, build: File): CarSelection = {
+    val fields = Set("schema", "buildRoot", "ownerRoot", "coordinate", "resultFile")
+    if (_string(cursor, "kind") != "producer" || !adapter.keys.exists(_.toSet == fields))
+      _fail("scoped CAR requires the declared producer input")
+    val buildroot = _absolute(_string(adapter, "buildRoot"))
+    val ownerroot = _absolute(_string(adapter, "ownerRoot"))
+    if (!Files.isDirectory(buildroot, LinkOption.NOFOLLOW_LINKS) || !Files.isDirectory(ownerroot, LinkOption.NOFOLLOW_LINKS) ||
+      buildroot.toRealPath() != buildroot || buildroot != build.toPath.toRealPath() || ownerroot.toRealPath() != ownerroot)
+      _fail("foreign or noncanonical CAR build/owner root")
+    _within(ownerroot, path)
+    val repository = _relative(ownerroot, _string(cursor, "repository"))
+    val staging = _relative(ownerroot, _string(cursor, "staging"))
+    if (repository.getFileName.toString != "repository" || !Files.isDirectory(repository, LinkOption.NOFOLLOW_LINKS) ||
+      !Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS) || repository.startsWith(staging) || staging.startsWith(repository) ||
+      repository.startsWith(buildroot) || buildroot.startsWith(repository) ||
+      staging.startsWith(buildroot) || buildroot.startsWith(staging))
+      _fail("scoped CAR requires a private warehouse repository and separate staging")
+    val result = _within(staging, _absolute(_string(adapter, "resultFile")))
+    if (result == path || Files.exists(result, LinkOption.NOFOLLOW_LINKS))
+      _fail("scoped CAR result is already present or crosses its input")
+    val coordinate = _coordinate(_object(adapter, "coordinate"))
+    if (!coordinate.version.endsWith("-SNAPSHOT")) _fail("scoped CAR requires SNAPSHOT coordinates")
+    CarSelection(_identity(_string(cursor, "scope")), _identity(_string(cursor, "ownerWorkspace")),
+      _identity(_string(cursor, "selection")), _identity(_string(cursor, "publication")), repository, result, coordinate)
+  }
+
+  private[cozy] def admitCar(selection: CarSelection, release: CarComponentReleaseProjection): Unit = {
+    val coordinate = Coordinate(release.identity.mavenGroupId(), release.identity.mavenArtifactId(), release._release)
+    if (selection.coordinate != coordinate) _fail("scoped CAR coordinate differs from the producer project")
+    val repository = selection.repository
+    val relative = release._car_repository_relative_path
+    val archive = _relative(repository, "car/" + relative)
+    val metadata = archive.getParent.getParent.resolve("maven-metadata.xml")
+    val catalog = _relative(repository, "catalog/" + release.coordinate.carCatalogRelativePath())
+    val catalogdir = catalog.getParent
+    val artifact = coordinate.module
+    val sidecars = Vector(".cml", ".model-metadata.json", ".model-metadata.yaml")
+      .map(suffix => catalogdir.resolve(artifact + suffix))
+    val knowledge = catalogdir.resolve(artifact).resolve(coordinate.version).resolve("component-knowledge.json")
+    (Vector(metadata, repository.resolve("catalog/index.json"), knowledge) ++ sidecars).foreach(_within(repository, _))
+  }
+
+  private[cozy] def recordCar(selection: CarSelection, destination: File): Unit = {
+    val artifact = _within(selection.repository, destination.toPath.toAbsolutePath.normalize)
+    if (!Files.isRegularFile(artifact, LinkOption.NOFOLLOW_LINKS) || Files.size(artifact) == 0)
+      _fail("scoped CAR publisher did not produce the selected archive")
+    val receipt = Json.obj(
+      "schema" -> Json.fromString("sbt-cozy.development-car-publication.v1"),
+      "scope" -> Json.fromString(selection.scope), "owner" -> Json.fromString(selection.owner),
+      "selection" -> Json.fromString(selection.selection), "publication" -> Json.fromString(selection.publication),
+      "coordinate" -> _coordinate_json(selection.coordinate),
+      "archive" -> Json.fromString(artifact.toString), "bytes" -> Json.fromLong(Files.size(artifact))
+    )
+    Files.createDirectories(selection.result.getParent)
+    Files.write(selection.result, receipt.noSpaces.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW)
+  }
+
+  private def _read_jar(cursor: HCursor, adapter: HCursor, path: Path, build: File, kind: String, scope: String,
+    selection: String, schema: String): Input = {
     if (schema != "sbt-cozy.development-artifact.v1" && schema != "sbt-cozy.development-artifact.v2")
       _fail("unexpected adapter schema")
     Vector("component", "buildWorkspace", "ownerWorkspace", "scope", "selection").foreach { key =>
@@ -237,7 +313,7 @@ object CozyDevelopmentArtifactOverlay {
     val buildroot = _absolute(_string(adapter, "buildRoot"))
     val ownerroot = _absolute(_string(adapter, "ownerRoot"))
     if (!Files.isDirectory(buildroot, LinkOption.NOFOLLOW_LINKS) || !Files.isDirectory(ownerroot, LinkOption.NOFOLLOW_LINKS) ||
-      buildroot.toRealPath() != buildRoot.toPath.toRealPath() || ownerroot.toRealPath() != ownerroot)
+      buildroot.toRealPath() != build.toPath.toRealPath() || ownerroot.toRealPath() != ownerroot)
       _fail("foreign or noncanonical build/owner root")
     _within(ownerroot, path)
     val repository = _within(ownerroot, _absolute(_string(adapter, "repositoryRoot")))

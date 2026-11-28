@@ -22,7 +22,7 @@ import scala.sys.process._
  *  version Aug.  8, 2026
  *  version Sep. 28, 2026
  *  version Oct. 31, 2026
- * @version Nov. 19, 2026
+ * @version Nov. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 final case class CozyProjectConfig(
@@ -862,9 +862,7 @@ object CozyPlugin extends AutoPlugin {
       cozyProjectConfig.value.value("review.cozy.provider_version")
         .orElse(cozyProjectMetadata.value.value("review.cozy.provider_version")),
     cozyGenerate := {
-      val selection = if (thisProject.value.autoPlugins.contains(CozyDevelopmentArtifactsPlugin))
-        sys.props.get("sm.artifact.selection").map(path => CozyDevelopmentArtifactOverlay.read(file(path), (LocalRootProject / baseDirectory).value))
-      else None
+      val selection = CozyDevelopmentArtifactsPlugin._selection.value
       val generatorselection = selection.filter(_.generator.nonEmpty)
       val dependencyresolver = dependencyResolution.value
       val updateconfig = updateConfiguration.value
@@ -1070,7 +1068,8 @@ object CozyPlugin extends AutoPlugin {
       val dependencies = cozyCarDependencies.value
       val repositories = cozyCarRepositories.value
       val carcache = target.value / "cozy" / "car-cache"
-      dependencies.map(CarDependencyResolver.resolve(_, repositories, carcache))
+      val scoped = CozyDevelopmentArtifactsPlugin._car_selection.value.map(_.repository.resolve("car").toFile)
+      dependencies.map(CarDependencyResolver.resolve(_, repositories, carcache, scoped))
     },
 
     cozyResolvedCarRuntimeJars := {
@@ -1349,37 +1348,14 @@ object CozyPlugin extends AutoPlugin {
     cozyPublishSAR := cozyPublishSar.value,
 
     cozyPublishLocalCar := Def.taskDyn {
-      val localwarehouse = cozyLocalWarehouseDir.value
-      val publication = CarPublicationCoordinate._project(
-        cozyProjectMetadata.value,
-        scalaBinaryVersion.value,
-        target.value,
-        localwarehouse
-      )
-      validatePublishVersion(publication.release._release, "cozyPublishLocalCar", expectsnapshot = true)
-      Def.task {
-        val archive = cozyBuildCar.value
-        val modelmetadata = Option(target.value / "cozy" / "model-metadata.json").filter(_.isFile)
-        val basedir = baseDirectory.value
-        val delegateprojectdir = cozyDelegateProjectDir.value
-        val delegatecommand = cozyDelegateCommand.value
-        val log = streams.value.log
-        CozySbtBridge.publishCar(
-          projectdir = basedir,
-          warehousedir = localwarehouse,
-          name = publication.release.identity.mavenArtifactId(),
-          version = publication.release._release,
-          archive = archive,
-          modelmetadata = modelmetadata,
-          localpublication = true,
-          basedir = basedir,
-          delegateprojectdir = delegateprojectdir,
-          delegatecommand = delegatecommand,
-          log = log
-        )
-        log.info(s"[sbt-cozy] published local Car to ${publication.destination.getAbsolutePath}")
-        publication.destination
-      }
+      _publish_local_car(cozyLocalWarehouseDir.value, None)
+    }.value,
+
+    CozyDevelopmentArtifactsPlugin._publish_scoped_car := Def.taskDyn {
+      val selection = CozyDevelopmentArtifactsPlugin._car_selection.value
+        .getOrElse(sys.error("Scoped CAR publication requires its producer input"))
+      if (cozyPackaging.value != "car") sys.error("Scoped CAR publication requires a CAR project")
+      _publish_local_car(selection.warehouse, Some(selection))
     }.value,
 
     cozyPublishLocalSar := Def.taskDyn {
@@ -1788,6 +1764,42 @@ object CozyPlugin extends AutoPlugin {
   private def _validate_release_distribution(version: String, requirereleaseversion: Boolean): Unit =
     if (requirereleaseversion && version.toUpperCase(java.util.Locale.ROOT).contains("SNAPSHOT"))
       sys.error(s"[sbt-cozy] release distribution rejects SNAPSHOT version: ${version}")
+
+  private def _publish_local_car(warehouse: File,
+    selection: Option[CozyDevelopmentArtifactOverlay.CarSelection]): Def.Initialize[Task[File]] = Def.taskDyn {
+    val publication = CarPublicationCoordinate._project(
+      cozyProjectMetadata.value,
+      scalaBinaryVersion.value,
+      target.value,
+      warehouse
+    )
+    validatePublishVersion(publication.release._release, "cozyPublishLocalCar", expectsnapshot = true)
+    selection.foreach(CozyDevelopmentArtifactOverlay.admitCar(_, publication.release))
+    Def.task {
+      val archive = cozyBuildCar.value
+      val modelmetadata = Option(target.value / "cozy" / "model-metadata.json").filter(_.isFile)
+      val basedir = baseDirectory.value
+      val delegateprojectdir = cozyDelegateProjectDir.value
+      val delegatecommand = cozyDelegateCommand.value
+      val log = streams.value.log
+      CozySbtBridge.publishCar(
+        projectdir = basedir,
+        warehousedir = warehouse,
+        name = publication.release.identity.mavenArtifactId(),
+        version = publication.release._release,
+        archive = archive,
+        modelmetadata = modelmetadata,
+        localpublication = true,
+        basedir = basedir,
+        delegateprojectdir = delegateprojectdir,
+        delegatecommand = delegatecommand,
+        log = log
+      )
+      selection.foreach(CozyDevelopmentArtifactOverlay.recordCar(_, publication.destination))
+      log.info(s"[sbt-cozy] published local Car to ${publication.destination.getAbsolutePath}")
+      publication.destination
+    }
+  }
 
   private[cozy] def validatePublishVersion(version: String, taskname: String, expectsnapshot: Boolean): Unit = {
     val issnapshot = isSnapshotVersion(version)
