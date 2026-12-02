@@ -24,6 +24,8 @@ lazy val verifyScaladocStaging = taskKey[Unit](
 lazy val verifyScaladocDisclosure = taskKey[Unit](
   "DOC03-SDOC-AC-02: verify public-only Scaladoc disclosure without source links"
 )
+lazy val verifyDocumentationOmitted = taskKey[Unit]("Verify ordinary CAR build omitted both doc tasks")
+lazy val verifyProductionDocumentation = taskKey[Unit]("Verify explicit production opt-in generated HTML and a doc JAR")
 lazy val projectIdentityEvidence = settingKey[CozyProjectIdentityEvidence](
   "Admitted canonical project identity evidence"
 )
@@ -45,6 +47,35 @@ lazy val root = (project in file("."))
     resolvers += "CNCF workspace Maven repository" at "file:///Users/asami/src/maven-repository/repository/maven",
     libraryDependencies += "org.goldenport" %% "goldenport-cncf" % "0.5.2",
     Compile / sourceGenerators := Seq.empty,
+    // Development and production both default to no generated documentation.
+    // For a production release: set cozyProductionScaladoc := true.
+    // Set cozyDocumentationComposition := Some(file("composition.json")) only
+    // in the already declared, version-matched Documentation child project.
+    // The primary project leaves it unset and its CAR remains documentation-free.
+    cozyProductionScaladoc := false,
+    Compile / doc := {
+      val documentation = (Compile / doc).value
+      IO.write(target.value / "doc-task-was-run", "doc\n")
+      documentation
+    },
+    Compile / packageDoc := {
+      val archive = (Compile / packageDoc).value
+      IO.write(target.value / "doc-jar-task-was-run", "packageDoc\n")
+      archive
+    },
+    verifyDocumentationOmitted := {
+      if ((Compile / packageDoc / publishArtifact).value ||
+          (target.value / "doc-task-was-run").exists() ||
+          (target.value / "doc-jar-task-was-run").exists() ||
+          (target.value / "cozy" / "scaladoc" / "index.html").exists())
+        sys.error("Default CAR build evaluated documentation or enabled doc publication")
+    },
+    verifyProductionDocumentation := {
+      if (!(Compile / packageDoc / publishArtifact).value ||
+          !(target.value / "doc-task-was-run").isFile ||
+          !(target.value / "doc-jar-task-was-run").isFile)
+        sys.error("Production opt-in did not generate both HTML and doc JAR")
+    },
     verifyScaladocStaging := {
       val staging = target.value / "cozy" / "scaladoc"
       val manifest = staging / "scaladoc-manifest.json"

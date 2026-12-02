@@ -1,4 +1,9 @@
 > clean
+> cozyBuildCar
+> verifyDocumentationOmitted
+> set cozyProductionScaladoc := true
+> cozyBuildCar
+> verifyProductionDocumentation
 > cozyScaladocArchive
 > verifyScaladocStaging
 > verifyScaladocDisclosure

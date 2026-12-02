@@ -22,7 +22,8 @@ import scala.sys.process._
  *  version Aug.  8, 2026
  *  version Sep. 28, 2026
  *  version Oct. 31, 2026
- * @version Nov. 27, 2026
+ *  version Nov. 27, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 final case class CozyProjectConfig(
@@ -657,6 +658,8 @@ object CozyPlugin extends AutoPlugin {
     val cozySourceArchive = taskKey[File]("Write the canonical component source archive inventory evidence.")
     val cozyReleaseSourceArchive = taskKey[File]("Stage and strictly verify the opted-in Component release source.")
     val cozyScaladocArchive = taskKey[File]("Generate and stage public Scaladoc for CAR packaging.")
+    val cozyProductionScaladoc = settingKey[Boolean]("Opt in to ScalaDoc HTML and doc JAR generation for production (non-SNAPSHOT) builds; false by default. Set cozyDocumentationComposition only on the declared Documentation child.")
+    val cozyDocumentationComposition = settingKey[Option[File]]("Existing composition for this version-matched Documentation child; ordinary primary CARs leave this unset.")
     val cozyRuntimeClasspathFile = taskKey[File]("Write runtime classpath file for direct Java execution.")
     val cozyDevelopmentRuntimeManifest = taskKey[File]("Write development runtime admission evidence for a CAR project.")
     val cozyRuntimeEvidenceFiles = taskKey[Seq[File]]("Prepare the complete development runtime evidence set.")
@@ -736,6 +739,7 @@ object CozyPlugin extends AutoPlugin {
 
   private[cozy] val _cncf_runtime_descriptor_selection =
     TaskKey[Option[File]]("cozyCncfRuntimeDescriptorSelection", "Select CNCF runtime descriptor preparation for nonempty cozy component sources.")
+  private val _production_scaladoc_enabled = SettingKey[Boolean]("cozyProductionScaladocEnabled", "Admit explicit production ScalaDoc generation against the selected publication version.")
 
   override def requires: Plugins = plugins.JvmPlugin && CozyDevelopmentArtifactsPlugin
   override def trigger: PluginTrigger = noTrigger
@@ -788,6 +792,19 @@ object CozyPlugin extends AutoPlugin {
     }.value,
     cozySkipUnchangedGeneration := cozyProjectConfig.value.boolean("generation.skip_unchanged").getOrElse(true),
     cozyWebDescriptorSync := cozyProjectConfig.value.boolean("generation.web_descriptor_sync").getOrElse(true),
+    cozyProductionScaladoc := false,
+    cozyDocumentationComposition := None,
+    _production_scaladoc_enabled := {
+      val enabled = cozyProductionScaladoc.value
+      if (enabled) {
+        val release = if (cozyPackaging.value == "car")
+          CarPublicationCoordinate._component_release(cozyProjectMetadata.value, scalaBinaryVersion.value)._release
+        else version.value
+        validatePublishVersion(release, "cozyProductionScaladoc", expectsnapshot = false)
+      }
+      enabled
+    },
+    Compile / packageDoc / publishArtifact := _production_scaladoc_enabled.value,
 
     cozyPackaging := CozyPackagingPolicy.resolve(cozyProjectMetadata.value).packaging,
     cozyWireStandardPublishTasks := {
@@ -1125,6 +1142,18 @@ object CozyPlugin extends AutoPlugin {
 
     cozyBuildCar := Def.taskDyn {
       val projectmetadata = cozyProjectMetadata.value
+      val documentationtask: Def.Initialize[Task[Option[File]]] =
+        if (_production_scaladoc_enabled.value) Def.task[Option[File]] {
+          val staging = cozyScaladocArchive.value
+          val documentationjar = (Compile / packageDoc).value
+          if (!documentationjar.isFile)
+            sys.error(s"[sbt-cozy] ScalaDoc JAR was not created: $documentationjar")
+          Some(staging)
+        }
+        else Def.task[Option[File]] { None }
+      // A composition selects a Documentation child, never the primary CAR.
+      // Omitted documentation must not inspect a stale stage or composition.
+      val composition = if (_production_scaladoc_enabled.value) cozyDocumentationComposition.value else None
       val releasesourcetask: Def.Initialize[Task[Option[(File, CozyReleaseSourceVerification)]]] =
         CozyReleaseSourcePolicy.resolve(projectmetadata) match {
           case None => Def.task[Option[(File, CozyReleaseSourceVerification)]] { None }
@@ -1186,7 +1215,7 @@ object CozyPlugin extends AutoPlugin {
         val releasesource = releasesourcetask.value
         val sourcedir = cozySourceDir.value
         val log = streams.value.log
-        val scaladoc = cozyScaladocArchive.value
+        val scaladoc = documentationtask.value
         val publication = CarPublicationCoordinate._project(
           cozyProjectMetadata.value,
           scalaBinaryVersion.value,
@@ -1244,10 +1273,11 @@ object CozyPlugin extends AutoPlugin {
           delegateprojectdir = cozyDelegateProjectDir.value,
           delegatecommand = cozyDelegateCommand.value,
           log = log,
-          scaladocdir = Some(scaladoc),
+          scaladocdir = composition.flatMap(_ => scaladoc),
           releasesourcedir = releasesource.map(_._1),
           releasesourceverification = releasesource.map(_._2),
-          sourceBuildVersions = sourcepackaging.sourceversions
+          sourceBuildVersions = sourcepackaging.sourceversions,
+          composition = composition
         )
 
         streams.value.log.info(s"[sbt-cozy] built CAR: ${archive.getAbsolutePath}")
@@ -3801,7 +3831,8 @@ private[cozy] object CozySbtBridge {
     scaladocdir: Option[File] = None,
     releasesourcedir: Option[File] = None,
     releasesourceverification: Option[CozyReleaseSourceVerification] = None,
-    sourceBuildVersions: Option[(String, String)] = None
+    sourceBuildVersions: Option[(String, String)] = None,
+    composition: Option[File] = None
   ): Unit = {
     if (releasesourcedir.isDefined != releasesourceverification.isDefined)
       sys.error("[sbt-cozy] release-source packaging requires directory and verification inputs together")
@@ -3829,6 +3860,7 @@ private[cozy] object CozySbtBridge {
             Vector("--project-dir", projectdir.getAbsolutePath) ++
             CozySourceBuildPackaging.arguments(sourceBuildVersions) ++
             scaladocdir.toVector.flatMap(directory => Vector("--scaladoc-dir", directory.getAbsolutePath)) ++
+            composition.toVector.flatMap(file => Vector("--composition", file.getAbsolutePath)) ++
             releasesourcedir.toVector.flatMap(directory => Vector("--release-source-dir", directory.getAbsolutePath)) ++
             releasesourceverification.toVector.flatMap { verification =>
               Vector(
