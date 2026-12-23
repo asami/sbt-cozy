@@ -739,6 +739,8 @@ object CozyPlugin extends AutoPlugin {
 
   private[cozy] val _cncf_runtime_descriptor_selection =
     TaskKey[Option[File]]("cozyCncfRuntimeDescriptorSelection", "Select CNCF runtime descriptor preparation for nonempty cozy component sources.")
+  private val _cncf_generation_classpath =
+    TaskKey[Seq[File]]("cozyCncfGenerationClasspath", "Resolve the Compile inputs available before CAR API generation.")
   private val _production_scaladoc_enabled = SettingKey[Boolean]("cozyProductionScaladocEnabled", "Admit explicit production ScalaDoc generation against the selected publication version.")
 
   override def requires: Plugins = plugins.JvmPlugin && CozyDevelopmentArtifactsPlugin
@@ -776,6 +778,13 @@ object CozyPlugin extends AutoPlugin {
     cozyGenerationTarget := CozyGenerationVersionContract.generationTarget(cozyProjectMetadata.value),
     cozyCncfRuntimeDescriptorInput := None,
     cozyCncfRuntimeArtifactInput := None,
+    _cncf_generation_classpath := Def.taskDyn {
+      if (ComponentApiDependencyResolution.isRequired(cozyCarDependencies.value))
+        // CAR APIs are added to unmanagedJars after generation.
+        Def.task { (Compile / internalDependencyClasspath).value.files ++ (Compile / managedClasspath).value.files }
+      else
+        Def.task { (Compile / dependencyClasspath).value.files }
+    }.value,
     _cncf_runtime_descriptor_selection := Def.taskDyn {
       val sourcedir = cozySourceDir.value
       val backend = cozyGeneratorBackend.value.trim.toLowerCase
@@ -890,7 +899,7 @@ object CozyPlugin extends AutoPlugin {
       val backend = cozyGeneratorBackend.value.trim.toLowerCase
       val delegateprojectdir = cozyDelegateProjectDir.value
       val delegatecommand = cozyDelegateCommand.value
-      val resolvedfiles = (Compile / dependencyClasspath).value.files
+      val resolvedfiles = _cncf_generation_classpath.value
       val projectmetadata = cozyProjectMetadata.value
       val generationtarget = CozyGenerationVersionContract.requireGenerationTarget(
         projectmetadata,

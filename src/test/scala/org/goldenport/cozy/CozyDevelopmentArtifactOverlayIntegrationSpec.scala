@@ -244,9 +244,14 @@ lazy val root = project.in(file(".")).configs(ScalafixConfig)
       Files.createDirectory(owner.resolve("repo"))
       Files.createDirectory(owner.resolve("stage"))
       val local = Paths.get(sys.props("user.home"), ".ivy2", "local")
+      val cozyversion = "0.3.3-SNAPSHOT"
+      val cozyivy = local.resolve(s"org.simplemodeling/cozy_2.12/$cozyversion/ivys/ivy.xml")
+      val modelerversion = (scala.xml.XML.loadFile(cozyivy.toFile) \ "dependencies" \ "dependency")
+        .find(node => (node \@ "org") == "org.simplemodeling" && (node \@ "name") == "simplemodeler_2.12")
+        .map(_ \@ "rev").filter(_.nonEmpty).getOrElse(fail(s"Missing SimpleModeler dependency in $cozyivy"))
       val roots = Vector(
-        ("cozy", "org.simplemodeling", "cozy_2.12", "cozy", "0.3.3-SNAPSHOT", "2.12.20"),
-        ("modeler", "org.simplemodeling", "simplemodeler_2.12", "simplemodeler", "1.1.26-SNAPSHOT", "2.12.20"),
+        ("cozy", "org.simplemodeling", "cozy_2.12", "cozy", cozyversion, "2.12.20"),
+        ("modeler", "org.simplemodeling", "simplemodeler_2.12", "simplemodeler", modelerversion, "2.12.20"),
         ("cncf", "org.goldenport", "goldenport-cncf_3", "goldenport-cncf", "0.5.6-SNAPSHOT", "3.3.8"))
       def _published_(organization: String, module: String, version: String, part: String): Path = {
         val base = local.resolve(organization).resolve(module).resolve(version)
@@ -292,8 +297,8 @@ lazy val root = project.in(file(".")).configs(ScalafixConfig)
           "publication" -> Json.fromString(publication), "publicationSelection" -> Json.fromString("selection-1"),
           "jar" -> Json.fromString(jar.toString), "ivy" -> Json.fromString(ivy.toString))
       }
-      val sharedcozy = local.resolve("org.simplemodeling/cozy_2.12/0.3.3-SNAPSHOT")
-      val sharedmodeler = local.resolve("org.simplemodeling/simplemodeler_2.12/1.1.26-SNAPSHOT")
+      val sharedcozy = local.resolve(s"org.simplemodeling/cozy_2.12/$cozyversion")
+      val sharedmodeler = local.resolve(s"org.simplemodeling/simplemodeler_2.12/$modelerversion")
       val sharedcncf = local.resolve("org.goldenport/goldenport-cncf_3/0.5.6-SNAPSHOT")
       val sharedbefore = Vector(sharedcozy, sharedmodeler, sharedcncf).map(_snapshot)
       Vector("a", "b").foreach { publication =>
@@ -357,10 +362,10 @@ packaging:
           "selection" -> Json.fromString("selection-" + publication), "cozyArtifact" -> Json.obj(
             "schema" -> Json.fromString("sbt-cozy.development-artifact.v2"), "selection" -> Json.fromString("selection-" + publication),
             "resultFile" -> Json.fromString(owner.resolve(name + "-result.json").toString),
-            "generator" -> Json.obj("cozyVersion" -> Json.fromString("0.3.3-SNAPSHOT"),
-              "modelerVersion" -> Json.fromString("1.1.26-SNAPSHOT"), "batch" -> Json.fromString(publication),
-              "mappings" -> Json.arr(_mapping_("org.simplemodeling", "cozy_2.12", "0.3.3-SNAPSHOT", publication),
-                _mapping_("org.simplemodeling", "simplemodeler_2.12", "1.1.26-SNAPSHOT", publication))))))
+            "generator" -> Json.obj("cozyVersion" -> Json.fromString(cozyversion),
+              "modelerVersion" -> Json.fromString(modelerversion), "batch" -> Json.fromString(publication),
+              "mappings" -> Json.arr(_mapping_("org.simplemodeling", "cozy_2.12", cozyversion, publication),
+                _mapping_("org.simplemodeling", "simplemodeler_2.12", modelerversion, publication))))))
         val file = owner.resolve(name + "-" + publication + ".json")
         _write(file, selected.noSpaces)
         file
@@ -400,8 +405,8 @@ packaging:
               key.get[Option[String]]("classifier").toOption.flatten.nonEmpty
           } shouldBe true
           val observation = cursor.downField("observation")
-          observation.get[String]("cozyVersion").fold(throw _, identity) shouldBe "0.3.3-SNAPSHOT"
-          observation.get[String]("simpleModelerVersion").fold(throw _, identity) shouldBe "1.1.26-SNAPSHOT"
+          observation.get[String]("cozyVersion").fold(throw _, identity) shouldBe cozyversion
+          observation.get[String]("simpleModelerVersion").fold(throw _, identity) shouldBe modelerversion
         }
         val generated = _snapshot(consumer.resolve("target")).keys.filter(_.endsWith(".scala")).toVector
         generated.nonEmpty shouldBe true
