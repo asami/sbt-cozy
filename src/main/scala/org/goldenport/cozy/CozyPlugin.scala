@@ -741,6 +741,10 @@ object CozyPlugin extends AutoPlugin {
     TaskKey[Option[File]]("cozyCncfRuntimeDescriptorSelection", "Select CNCF runtime descriptor preparation for nonempty cozy component sources.")
   private val _cncf_generation_classpath =
     TaskKey[Seq[File]]("cozyCncfGenerationClasspath", "Resolve the Compile inputs available before CAR API generation.")
+  private val _generate_scala_sources =
+    TaskKey[Seq[File]]("cozyGenerateScalaSources", "Run the configured Cozy source generator.")
+  private val _prepare_development_runtime_manifest =
+    TaskKey[File]("cozyPrepareDevelopmentRuntimeManifest", "Prepare current development runtime evidence.")
   private val _production_scaladoc_enabled = SettingKey[Boolean]("cozyProductionScaladocEnabled", "Admit explicit production ScalaDoc generation against the selected publication version.")
 
   override def requires: Plugins = plugins.JvmPlugin && CozyDevelopmentArtifactsPlugin
@@ -888,6 +892,19 @@ object CozyPlugin extends AutoPlugin {
       cozyProjectConfig.value.value("review.cozy.provider_version")
         .orElse(cozyProjectMetadata.value.value("review.cozy.provider_version")),
     cozyGenerate := {
+      val result = _generate_scala_sources.result.value
+      val sourcedir = cozySourceDir.value
+      val targetbase = target.value
+      result match {
+        case Value(files) => files
+        case Inc(failure) =>
+          if (CozyFileLoader.hasCmlSources(sourcedir) || CozyCarAbiEvidence.isDeclared(targetbase))
+            CozyDelegatedGenerator.invalidateCarModel(targetbase)
+          throw failure
+      }
+    },
+
+    _generate_scala_sources := {
       val selection = CozyDevelopmentArtifactsPlugin._selection.value
       val generatorselection = selection.filter(_.generator.nonEmpty)
       val dependencyresolver = dependencyResolution.value
@@ -922,8 +939,13 @@ object CozyPlugin extends AutoPlugin {
       }
 
       val cozyfiles = CozyFileLoader.load(sourcedir)
+      val targetbase = target.value
       if (cozyfiles.isEmpty) {
-        CozyRuntimeAbiResources.clear(target.value)
+        if (CozyCarAbiEvidence.isDeclared(targetbase))
+          CozyDelegatedGenerator.invalidateCarModel(targetbase)
+        else
+          CozyDelegatedGenerator.clearModelMetadata(targetbase)
+        CozyRuntimeAbiResources.clear(targetbase)
         log.debug(s"[sbt-cozy] no cozy sources found under ${sourcedir.getAbsolutePath}")
         Seq.empty
       } else {
@@ -967,6 +989,8 @@ object CozyPlugin extends AutoPlugin {
         } else {
         if (skipunchanged && !sideoutputsavailable)
           log.info("[sbt-cozy] regenerating because required CML model metadata side output is unavailable")
+        if (cozyfiles.exists(CozyFileLoader.isCmlSource) || CozyCarAbiEvidence.isDeclared(targetbase))
+          CozyDelegatedGenerator.invalidateCarModel(targetbase)
         backend match {
           case "cozy" =>
             if (config != CozyConfig.default) {
@@ -994,7 +1018,8 @@ object CozyPlugin extends AutoPlugin {
             generated
           case "legacy" =>
             if (generatorselection.nonEmpty) sys.error("[sbt-cozy] selected development generation requires the cozy backend")
-            CozyRuntimeAbiResources.clear(target.value)
+            CozyDelegatedGenerator.clearModelMetadata(targetbase)
+            CozyRuntimeAbiResources.clear(targetbase)
             val model = _parse_validated_model(cozyfiles)
             val generated = CozyGenerator.generate(model, targetdir, config)
             log.info(s"[sbt-cozy] generated ${generated.size} Scala source(s) using legacy backend")
@@ -1251,12 +1276,10 @@ object CozyPlugin extends AutoPlugin {
           .distinct
           .sortBy(_.getName)
         val componentapidescriptor = Option(target.value / "cozy" / "component-api-descriptor.json").filter(_.isFile)
-        val modelmetadata =
-          Option(target.value / "cozy" / "model-metadata.json").filter(_.isFile).toSeq ++
-            ((target.value / "cozy" / "model-metadata") ** "*.json").get.filter(_.isFile).sortBy(_.getAbsolutePath)
+        val modelmetadata = CozyDelegatedGenerator.modelMetadataFiles(target.value)
         val hascmlstylesnapshot = modelmetadata.exists(CozyManifestMetadata.hasCmlStyleSnapshot)
-        val abimanifestoutput = target.value / "cozy" / "abi-manifest.json"
-        if (abimanifestoutput.isFile)
+        val abimanifestoutput = CozyCarAbiEvidence.abiFile(target.value)
+        if (!CozyFileLoader.hasCmlSources(sourcedir) && abimanifestoutput.isFile)
           IO.delete(abimanifestoutput)
         val packagingmetadata = CozyManifestMetadata.from(
           cozyManifestMetadata.value,
@@ -1286,7 +1309,8 @@ object CozyPlugin extends AutoPlugin {
           releasesourcedir = releasesource.map(_._1),
           releasesourceverification = releasesource.map(_._2),
           sourceBuildVersions = sourcepackaging.sourceversions,
-          composition = composition
+          composition = composition,
+          cmlSourceDir = _cml_source_selection(baseDirectory.value, sourcedir, cozyProjectConfig.value)
         )
 
         streams.value.log.info(s"[sbt-cozy] built CAR: ${archive.getAbsolutePath}")
@@ -1597,7 +1621,22 @@ object CozyPlugin extends AutoPlugin {
     },
 
     cozyDevelopmentRuntimeManifest := {
-      val out = target.value / "cncf.d" / "car-runtime-manifest.json"
+      val result = _prepare_development_runtime_manifest.result.value
+      val targetbase = target.value
+      val selected = _cml_source_selection(baseDirectory.value, cozySourceDir.value, cozyProjectConfig.value)
+      result match {
+        case Value(manifest) => manifest
+        case Inc(failure) =>
+          if (selected.nonEmpty || CozyCarAbiEvidence.isDeclared(targetbase))
+            CozyCarAbiEvidence.invalidateRuntimeManifest(targetbase)
+          throw failure
+      }
+    },
+
+    _prepare_development_runtime_manifest := {
+      val targetbase = target.value
+      val sourcedir = cozySourceDir.value
+      val out = CozyCarAbiEvidence.runtimeManifest(targetbase)
       CozySbtBridge.prepareDevelopmentRuntimeEvidence(
         projectDir = baseDirectory.value,
         runtimeClasspathFile = cozyRuntimeClasspathFile.value,
@@ -1605,8 +1644,11 @@ object CozyPlugin extends AutoPlugin {
         baseDir = baseDirectory.value,
         delegateProjectDir = cozyDelegateProjectDir.value,
         delegateCommand = cozyDelegateCommand.value,
-        log = streams.value.log
+        log = streams.value.log,
+        cmlSourceDir = _cml_source_selection(baseDirectory.value, sourcedir, cozyProjectConfig.value)
       )
+      if (CozyFileLoader.hasCmlSources(sourcedir))
+        CozyCarAbiEvidence.requireGenerated(targetbase, out)
       streams.value.log.info(s"[sbt-cozy] wrote development runtime manifest: ${out.getAbsolutePath}")
       out
     },
@@ -1620,10 +1662,12 @@ object CozyPlugin extends AutoPlugin {
         sys.error(s"[sbt-cozy] development runtime descriptor was not generated: ${descriptor.getAbsolutePath}")
       if (carrier.exists && !carrier.isFile)
         sys.error(s"[sbt-cozy] development Component knowledge carrier is not a file: ${carrier.getAbsolutePath}")
-      if (carrier.isFile)
-        Seq(classpath, descriptor, carrier, manifest)
-      else
-        Seq(classpath, descriptor, manifest)
+      val abi =
+        if (CozyFileLoader.hasCmlSources(cozySourceDir.value))
+          Vector(CozyCarAbiEvidence.requireGenerated(target.value, manifest))
+        else
+          Vector.empty
+      (Seq(classpath, descriptor) ++ Option(carrier).filter(_.isFile) ++ abi) :+ manifest
     },
 
     cozyPrepareRuntime := {
@@ -2182,6 +2226,12 @@ object CozyPlugin extends AutoPlugin {
       if (f.isAbsolute) f else base / f.getPath
     }
 
+  private def _cml_source_selection(base: File, selected: File, config: CozyProjectConfig): Option[File] = {
+    val candidates = Vector(selected, base / "src" / "main" / "cozy") ++
+      _config_file(base, config.value("generation.source_dir"))
+    if (candidates.distinct.exists(CozyFileLoader.hasCmlSources)) Some(selected) else None
+  }
+
   private def _parse_validated_model(cozyfiles: Seq[File]): CozyModel = {
     val model = CozyParser.parseAll(cozyfiles) match {
       case Right(value) => value
@@ -2256,6 +2306,12 @@ private[cozy] object CozyFileLoader {
         .sortBy(_.getAbsolutePath)
     }
   }
+
+  def isCmlSource(source: File): Boolean =
+    source.getName.endsWith(".cml")
+
+  def hasCmlSources(sourceDir: File): Boolean =
+    load(sourceDir).exists(isCmlSource)
 
   def loadSarSources(sourcedir: File): Seq[File] = {
     if (!sourcedir.exists()) {
@@ -3143,6 +3199,41 @@ ${body}
   }
 }
 
+private[cozy] object CozyCarAbiEvidence {
+  private val _abi_identity = "target/cozy/abi-manifest.json"
+
+  def abiFile(targetBase: File): File =
+    targetBase / "cozy" / "abi-manifest.json"
+
+  def runtimeManifest(targetBase: File): File =
+    targetBase / "cncf.d" / "car-runtime-manifest.json"
+
+  def isDeclared(targetBase: File): Boolean =
+    _declared_paths(runtimeManifest(targetBase)).contains(_abi_identity)
+
+  def requireGenerated(targetBase: File, manifest: File): File = {
+    val abi = abiFile(targetBase)
+    if (_declared_paths(manifest).count(_ == _abi_identity) != 1 || !abi.isFile || abi.length() == 0L)
+      sys.error(s"[sbt-cozy] development runtime evidence requires one current generated CML ABI: ${abi.getAbsolutePath}")
+    abi
+  }
+
+  def invalidate(targetBase: File): Unit = {
+    invalidateRuntimeManifest(targetBase)
+    Files.deleteIfExists(abiFile(targetBase).toPath)
+  }
+
+  def invalidateRuntimeManifest(targetBase: File): Unit = {
+    Files.deleteIfExists(runtimeManifest(targetBase).toPath)
+  }
+
+  private def _declared_paths(manifest: File): Vector[String] =
+    if (!manifest.isFile) Vector.empty
+    else _root_.io.circe.parser.parse(IO.read(manifest)).toOption
+      .flatMap(_.hcursor.get[Vector[_root_.io.circe.Json]]("evidence").toOption)
+      .toVector.flatten.flatMap(_.hcursor.get[String]("path").toOption)
+}
+
 private[cozy] object CozyDelegatedGenerator {
   private val _manifest_relative_path = "sbt-cozy/generated-files.txt"
   private val _source_marker = "/src_managed/main/"
@@ -3272,9 +3363,7 @@ private[cozy] object CozyDelegatedGenerator {
     val metadata = (workdir ** "model-metadata.json").get.filter(_.isFile).sortBy(_.getAbsolutePath)
     val targetmetadata = targetbasedir / "cozy" / "model-metadata.json"
     val targetmetadatadir = targetbasedir / "cozy" / "model-metadata"
-    IO.delete(targetmetadatadir)
-    if (targetmetadata.isFile)
-      IO.delete(targetmetadata)
+    clearModelMetadata(targetbasedir)
     metadata match {
       case Seq() =>
       case Seq(source) =>
@@ -3288,14 +3377,25 @@ private[cozy] object CozyDelegatedGenerator {
     }
   }
 
-  private[cozy] def hasModelMetadata(targetbasedir: File, expectedcount: Int): Boolean = {
-    val targetmetadata = targetbasedir / "cozy" / "model-metadata.json"
-    val targetmetadatadir = targetbasedir / "cozy" / "model-metadata"
-    val installed =
-      Option(targetmetadata).filter(_.isFile).toVector ++
-        (targetmetadatadir ** "*.json").get.filter(_.isFile).sortBy(_.getAbsolutePath)
-    installed.size == expectedcount
+  def modelMetadataFiles(targetBase: File): Vector[File] = {
+    val targetmetadata = targetBase / "cozy" / "model-metadata.json"
+    val targetmetadatadir = targetBase / "cozy" / "model-metadata"
+    Option(targetmetadata).filter(_.isFile).toVector ++
+      (targetmetadatadir ** "*.json").get.filter(_.isFile).sortBy(_.getAbsolutePath)
   }
+
+  def clearModelMetadata(targetBase: File): Unit = {
+    Files.deleteIfExists((targetBase / "cozy" / "model-metadata.json").toPath)
+    IO.delete(targetBase / "cozy" / "model-metadata")
+  }
+
+  def invalidateCarModel(targetBase: File): Unit = {
+    CozyCarAbiEvidence.invalidate(targetBase)
+    clearModelMetadata(targetBase)
+  }
+
+  private[cozy] def hasModelMetadata(targetbasedir: File, expectedcount: Int): Boolean =
+    modelMetadataFiles(targetbasedir).size == expectedcount
 
   private[cozy] def installGenerationProvenance(
     workdir: File,
@@ -3736,7 +3836,8 @@ private[cozy] object CozySbtBridge {
     baseDir: File,
     delegateProjectDir: Option[File],
     delegateCommand: Seq[String],
-    log: Logger
+    log: Logger,
+    cmlSourceDir: Option[File] = None
   ): Unit =
     _run(
       _request(
@@ -3745,7 +3846,7 @@ private[cozy] object CozySbtBridge {
           "--project-dir", projectDir.getAbsolutePath,
           "--runtime-classpath-file", runtimeClasspathFile.getAbsolutePath,
           "--save", output.getAbsolutePath
-        )
+        ) ++ _cml_source_dir_args(cmlSourceDir)
       ),
       baseDir,
       delegateProjectDir,
@@ -3841,7 +3942,8 @@ private[cozy] object CozySbtBridge {
     releasesourcedir: Option[File] = None,
     releasesourceverification: Option[CozyReleaseSourceVerification] = None,
     sourceBuildVersions: Option[(String, String)] = None,
-    composition: Option[File] = None
+    composition: Option[File] = None,
+    cmlSourceDir: Option[File] = None
   ): Unit = {
     if (releasesourcedir.isDefined != releasesourceverification.isDefined)
       sys.error("[sbt-cozy] release-source packaging requires directory and verification inputs together")
@@ -3867,6 +3969,7 @@ private[cozy] object CozySbtBridge {
             _csv_arg("model-metadata", modelmetadata.map(_.getAbsolutePath)) ++
             Vector("--abi-manifest-output", abimanifestoutput.getAbsolutePath) ++
             Vector("--project-dir", projectdir.getAbsolutePath) ++
+            _cml_source_dir_args(cmlSourceDir) ++
             CozySourceBuildPackaging.arguments(sourceBuildVersions) ++
             scaladocdir.toVector.flatMap(directory => Vector("--scaladoc-dir", directory.getAbsolutePath)) ++
             composition.toVector.flatMap(file => Vector("--composition", file.getAbsolutePath)) ++
@@ -4331,6 +4434,11 @@ private[cozy] object CozySbtBridge {
 
   private def _json_map(values: Map[String, String]): String =
     values.toVector.sortBy(_._1).map { case (k, v) => s"${_json(k)}: ${_json(v)}" }.mkString("{", ", ", "}")
+
+  private def _cml_source_dir_args(sourcedir: Option[File]): Vector[String] =
+    sourcedir.toVector.flatMap(directory =>
+      Vector("--cml-source-dir", directory.toPath.toAbsolutePath.normalize().toString)
+    )
 
   private def _csv_arg(name: String, values: Seq[String]): Vector[String] =
     if (values.isEmpty) Vector.empty else Vector(s"--${name}", values.mkString(","))

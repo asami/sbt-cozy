@@ -628,6 +628,54 @@ final class CozyDelegatedGeneratorSpec extends AnyWordSpec with Matchers with Gi
           complete shouldBe true
         }
       }
+
+      "clear only the generated CAR ABI evidence and model metadata on invalidation" in {
+        Given("a previously prepared CML runtime, its model metadata, and a source ABI")
+        _with_temp_dir("sbt-cozy-car-abi-invalidation") { dir =>
+          val targetdir = dir / "target"
+          val abi = _write(CozyCarAbiEvidence.abiFile(targetdir), "{}")
+          val manifest = _write(
+            CozyCarAbiEvidence.runtimeManifest(targetdir),
+            """{"evidence":[{"path":"target/cozy/abi-manifest.json"}]}"""
+          )
+          val metadata = _write(targetdir / "cozy" / "model-metadata" / "model-001.json", "{}")
+          val sourceabi = _write(dir / "src" / "main" / "car" / "abi-manifest.json", "{}")
+          CozyCarAbiEvidence.isDeclared(targetdir) shouldBe true
+
+          When("a generation change or failure invalidates those outputs")
+          CozyDelegatedGenerator.invalidateCarModel(targetdir)
+
+          Then("the generated projection and its declaration are removed, preserving authored sources")
+          abi.exists shouldBe false
+          manifest.exists shouldBe false
+          metadata.exists shouldBe false
+          sourceabi.isFile shouldBe true
+        }
+      }
+
+      "require a current development declaration for the generated CML ABI" in {
+        Given("a target ABI and a runtime manifest that declares only the source ABI")
+        _with_temp_dir("sbt-cozy-car-abi-evidence") { dir =>
+          val targetdir = dir / "target"
+          val abi = _write(CozyCarAbiEvidence.abiFile(targetdir), "{}")
+          val manifest = _write(
+            CozyCarAbiEvidence.runtimeManifest(targetdir),
+            """{"evidence":[{"path":"src/main/car/abi-manifest.json"}]}"""
+          )
+
+          When("the generated ABI is requested from legacy and current runtime evidence")
+          val legacy = intercept[RuntimeException](CozyCarAbiEvidence.requireGenerated(targetdir, manifest))
+          IO.write(manifest, """{"evidence":[{"path":"target/cozy/abi-manifest.json"}]}""")
+          val current = CozyCarAbiEvidence.requireGenerated(targetdir, manifest)
+          IO.delete(abi)
+          val missing = intercept[RuntimeException](CozyCarAbiEvidence.requireGenerated(targetdir, manifest))
+
+          Then("only an existing ABI with its exact generated declaration is returned")
+          legacy.getMessage should include("current generated CML ABI")
+          current shouldBe abi
+          missing.getMessage should include("current generated CML ABI")
+        }
+      }
     }
 
     "bind final generation provenance" which {

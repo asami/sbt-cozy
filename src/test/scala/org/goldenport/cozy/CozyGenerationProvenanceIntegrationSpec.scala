@@ -46,7 +46,7 @@ final class CozyGenerationProvenanceIntegrationSpec
         val delegatecommand = Seq("java", "-cp", classpath, "cozy.Cozy")
         val cncfversion = "0.5.17"
         val componentversion = "0.0.1-SNAPSHOT"
-        val sourceidentity = "src/main/cozy/derived-attributes.cml"
+        val sourceidentity = "models/derived-attributes.cml"
         val source = _write(
           projectroot.resolve(sourceidentity),
           Files.readString(
@@ -63,9 +63,13 @@ final class CozyGenerationProvenanceIntegrationSpec
           projectroot.resolve("project.yaml"),
           _project_yaml(cozyversion, cncfversion, componentversion)
         )
-        _write(
+        val sourceabi = _write(
           projectroot.resolve("src/main/car/abi-manifest.json"),
           _abi_manifest(componentversion)
+        )
+        _write(
+          projectroot.resolve("src/main/car/component-descriptor.json"),
+          s"""{"schemaVersion":3,"component":{"namespace":"com.example","id":"Sample","version":"$componentversion"}}"""
         )
         val mainjar = _write_zip(
           projectroot.resolve("target/sample.jar"),
@@ -104,15 +108,32 @@ final class CozyGenerationProvenanceIntegrationSpec
         )
         val provenance =
           projectroot.resolve("target/cozy/generation-provenance.json")
+        val runtimeclasspath = _write(
+          projectroot.resolve("target/cncf.d/runtime-classpath.txt"),
+          runtimejar.toString + "\n"
+        )
+        val runtimemanifest = CozyCarAbiEvidence.runtimeManifest(targetbasedir)
+        val generatedabi = CozyCarAbiEvidence.abiFile(targetbasedir)
+        _write(generatedabi.toPath, "stale generated ABI\n")
+        CozySbtBridge.prepareDevelopmentRuntimeEvidence(
+          projectDir = projectroot.toFile,
+          runtimeClasspathFile = runtimeclasspath.toFile,
+          output = runtimemanifest,
+          baseDir = projectroot.toFile,
+          delegateProjectDir = None,
+          delegateCommand = delegatecommand,
+          log = sbt.util.Logger.Null,
+          cmlSourceDir = Some(source.getParent.toFile)
+        )
+        val runtimeabi = IO.read(CozyCarAbiEvidence.requireGenerated(targetbasedir, runtimemanifest))
         CozySbtBridge.packageCar(
           archive = archive.toFile,
           mainjar = mainjar.toFile,
           libjars = Seq(runtimejar.toFile),
           spijars = Seq.empty,
           componentapidescriptor = None,
-          modelmetadata = Seq.empty,
-          abimanifestoutput =
-            projectroot.resolve("target/cozy/abi-manifest.json").toFile,
+          modelmetadata = CozyDelegatedGenerator.modelMetadataFiles(targetbasedir),
+          abimanifestoutput = generatedabi,
           projectdir = projectroot.toFile,
           name = "example-sample",
           version = componentversion,
@@ -122,7 +143,8 @@ final class CozyGenerationProvenanceIntegrationSpec
           basedir = projectroot.toFile,
           delegateprojectdir = None,
           delegatecommand = delegatecommand,
-          log = sbt.util.Logger.Null
+          log = sbt.util.Logger.Null,
+          cmlSourceDir = Some(source.getParent.toFile)
         )
 
         Then("packageCar validates aggregate V2 provenance before writing the archive")
@@ -134,6 +156,10 @@ final class CozyGenerationProvenanceIntegrationSpec
         Files.exists(projectroot.resolve("target/sbt-cozy/delegate-work")) shouldBe false
         _zip_text(archive, "generation-provenance.json") shouldBe
           Files.readString(provenance, StandardCharsets.UTF_8)
+        runtimeabi should include("\"Notice\"")
+        runtimeabi should not be (Files.readString(sourceabi, StandardCharsets.UTF_8))
+        _zip_text(archive, "abi-manifest.json") shouldBe runtimeabi
+        IO.read(generatedabi) shouldBe runtimeabi
       }
     }
   }
