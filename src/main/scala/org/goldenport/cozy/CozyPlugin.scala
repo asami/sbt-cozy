@@ -898,8 +898,7 @@ object CozyPlugin extends AutoPlugin {
       result match {
         case Value(files) => files
         case Inc(failure) =>
-          if (CozyFileLoader.hasCmlSources(sourcedir) || CozyCarAbiEvidence.isDeclared(targetbase))
-            CozyDelegatedGenerator.invalidateCarModel(targetbase)
+          CozyDelegatedGenerator.invalidateCarModel(targetbase, CozyFileLoader.hasCmlSources(sourcedir))
           throw failure
       }
     },
@@ -941,10 +940,7 @@ object CozyPlugin extends AutoPlugin {
       val cozyfiles = CozyFileLoader.load(sourcedir)
       val targetbase = target.value
       if (cozyfiles.isEmpty) {
-        if (CozyCarAbiEvidence.isDeclared(targetbase))
-          CozyDelegatedGenerator.invalidateCarModel(targetbase)
-        else
-          CozyDelegatedGenerator.clearModelMetadata(targetbase)
+        CozyDelegatedGenerator.invalidateCarModel(targetbase, currentCml = false)
         CozyRuntimeAbiResources.clear(targetbase)
         log.debug(s"[sbt-cozy] no cozy sources found under ${sourcedir.getAbsolutePath}")
         Seq.empty
@@ -989,8 +985,7 @@ object CozyPlugin extends AutoPlugin {
         } else {
         if (skipunchanged && !sideoutputsavailable)
           log.info("[sbt-cozy] regenerating because required CML model metadata side output is unavailable")
-        if (cozyfiles.exists(CozyFileLoader.isCmlSource) || CozyCarAbiEvidence.isDeclared(targetbase))
-          CozyDelegatedGenerator.invalidateCarModel(targetbase)
+        CozyDelegatedGenerator.invalidateCarModel(targetbase, cozyfiles.exists(CozyFileLoader.isCmlSource))
         backend match {
           case "cozy" =>
             if (config != CozyConfig.default) {
@@ -1627,8 +1622,7 @@ object CozyPlugin extends AutoPlugin {
       result match {
         case Value(manifest) => manifest
         case Inc(failure) =>
-          if (selected.nonEmpty || CozyCarAbiEvidence.isDeclared(targetbase))
-            CozyCarAbiEvidence.invalidateRuntimeManifest(targetbase)
+          CozyCarAbiEvidence.invalidate(targetbase, selected.nonEmpty)
           throw failure
       }
     },
@@ -3218,13 +3212,10 @@ private[cozy] object CozyCarAbiEvidence {
     abi
   }
 
-  def invalidate(targetBase: File): Unit = {
-    invalidateRuntimeManifest(targetBase)
+  def invalidate(targetBase: File, currentCml: Boolean): Unit = {
+    if (currentCml || isDeclared(targetBase))
+      Files.deleteIfExists(runtimeManifest(targetBase).toPath)
     Files.deleteIfExists(abiFile(targetBase).toPath)
-  }
-
-  def invalidateRuntimeManifest(targetBase: File): Unit = {
-    Files.deleteIfExists(runtimeManifest(targetBase).toPath)
   }
 
   private def _declared_paths(manifest: File): Vector[String] =
@@ -3389,8 +3380,8 @@ private[cozy] object CozyDelegatedGenerator {
     IO.delete(targetBase / "cozy" / "model-metadata")
   }
 
-  def invalidateCarModel(targetBase: File): Unit = {
-    CozyCarAbiEvidence.invalidate(targetBase)
+  def invalidateCarModel(targetBase: File, currentCml: Boolean): Unit = {
+    CozyCarAbiEvidence.invalidate(targetBase, currentCml)
     clearModelMetadata(targetBase)
   }
 
