@@ -43,8 +43,8 @@ final class CozyGenerationProvenanceIntegrationSpec
       _with_temp_dir("sbt-cozy-real-provenance") { projectroot =>
         Given("the current compiled Cozy runtime and one CNCF-aware CML CAR project")
         val classpath = Files.readString(classpathfile, StandardCharsets.UTF_8).trim
-        val delegatecommand = Seq("java", "-cp", classpath, "cozy.Cozy")
-        val cncfversion = "0.5.17"
+        val delegatecommand = CozyIntegrationRuntime.delegateCommand(classpath)
+        val cncfversion = sys.props.getOrElse("cozy.integration.cncf.version", "0.5.17")
         val componentversion = "0.0.1-SNAPSHOT"
         val sourceidentity = "models/derived-attributes.cml"
         val source = _write(

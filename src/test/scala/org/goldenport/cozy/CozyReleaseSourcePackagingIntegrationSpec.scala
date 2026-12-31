@@ -49,8 +49,8 @@ final class CozyReleaseSourcePackagingIntegrationSpec
       _with_temp_dir("sbt-cozy-release-source-packaging") { projectroot =>
         Given(s"the current compiled Cozy runtime at $cozyroot and a minimal CAR project with public release-source policy")
         val classpath = Files.readString(classpathfile, StandardCharsets.UTF_8).trim
-        val delegatecommand = Seq("java", "-cp", classpath, "cozy.Cozy")
-        val cncfversion = "0.5.17"
+        val delegatecommand = CozyIntegrationRuntime.delegateCommand(classpath)
+        val cncfversion = sys.props.getOrElse("cozy.integration.cncf.version", "0.5.17")
         val componentversion = "0.0.1-SNAPSHOT"
         _write(
           projectroot.resolve("build.sbt"),
@@ -62,18 +62,31 @@ final class CozyReleaseSourcePackagingIntegrationSpec
         )
         val cml = _write(
           projectroot.resolve("src/main/cozy/component.cml"),
-          "component ComponentReleaseSourcePackaging\n"
+          s"""# COMPONENT
+             |
+             |## ${_component_id}
+             |
+             |### PACKAGE
+             |
+             |${_component_namespace}.releasesource
+             |
+             |# VALUE
+             |
+             |## ReleaseInput
+             |
+             |### ATTRIBUTE
+             |
+             || name | type | multiplicity |
+             ||------|------|--------------|
+             || count | int | 1 |
+             |""".stripMargin
         )
         val source = _write(
           projectroot.resolve("src/main/scala/fixture/PublicApi.scala"),
           "package fixture\nfinal class PublicApi\n"
         )
-        val mainmanagedroot = projectroot.resolve("target/scala-3/src_managed/main")
-        val mainmanaged = _write(
-          mainmanagedroot.resolve("fixture/GeneratedMain.scala"),
-          "package fixture\nfinal class GeneratedMain\n"
-        )
-        val testmanagedroot = projectroot.resolve("target/scala-3/src_managed/test")
+        val mainmanagedroot = projectroot.resolve("target/scala-3.3.8/src_managed/main")
+        val testmanagedroot = projectroot.resolve("target/scala-3.3.8/src_managed/test")
         val testmanaged = _write(
           testmanagedroot.resolve("fixture/GeneratedTest.scala"),
           "package fixture\nfinal class GeneratedTest\n"
@@ -95,6 +108,26 @@ final class CozyReleaseSourcePackagingIntegrationSpec
         val staging = projectroot.resolve("target/cozy/release-source")
         val archive = projectroot.resolve(s"target/${_component_artifact}-${componentversion}.car")
         val abimanifestoutput = projectroot.resolve("target/cozy/abi-manifest.json")
+        val targetdir = projectroot.resolve("target")
+        val descriptor = CozyCncfRuntimeDescriptor.extractRequired(
+          Seq(runtimejar.toFile), targetdir.resolve("runtime.yaml").toFile
+        )
+        val mainmanaged = CozyDelegatedGenerator.generate(
+          sourcedir = cml.getParent.toFile,
+          cozyfiles = Seq(cml.toFile),
+          targetdir = mainmanagedroot.toFile,
+          targetbasedir = targetdir.toFile,
+          basedir = projectroot.toFile,
+          delegateprojectdir = None,
+          delegatecommand = delegatecommand,
+          settings = Map(
+            "generation.target" -> "cncf",
+            "generation.versions.cncf" -> cncfversion,
+            "generation.versions.cozy" -> cozyversion,
+            "runtime.cncf.descriptor" -> descriptor.toString
+          ) ++ CarPublicationCoordinate._generation_settings(CozyProjectConfig.load(projectyaml.toFile), "3"),
+          log = sbt.util.Logger.Null
+        )
 
         When("sbt-cozy stages source and sends it to current Cozy through the packaging bridge")
         CozySbtBridge.writeComponentReleaseSource(
@@ -102,7 +135,7 @@ final class CozyReleaseSourcePackagingIntegrationSpec
           output = staging.toFile,
           mode = "public",
           license = "Apache-2.0",
-          managedmainsources = Seq(mainmanaged.toFile),
+          managedmainsources = mainmanaged,
           managedmainroots = Seq(mainmanagedroot.toFile),
           managedtestsources = Seq(testmanaged.toFile),
           managedtestroots = Seq(testmanagedroot.toFile),
@@ -122,7 +155,7 @@ final class CozyReleaseSourcePackagingIntegrationSpec
           libjars = Seq(runtimejar.toFile),
           spijars = Seq.empty,
           componentapidescriptor = None,
-          modelmetadata = Seq.empty,
+          modelmetadata = CozyDelegatedGenerator.modelMetadataFiles(targetdir.toFile),
           abimanifestoutput = abimanifestoutput.toFile,
           projectdir = projectroot.toFile,
           name = _component_artifact,
@@ -136,7 +169,7 @@ final class CozyReleaseSourcePackagingIntegrationSpec
           log = sbt.util.Logger.Null,
           releasesourcedir = Some(staging.toFile),
           releasesourceverification = Some(CozyReleaseSourceVerification(
-            Seq(mainmanaged.toFile),
+            mainmanaged,
             Seq(mainmanagedroot.toFile),
             Seq(testmanaged.toFile),
             Seq(testmanagedroot.toFile),
@@ -154,7 +187,8 @@ final class CozyReleaseSourcePackagingIntegrationSpec
           "src/main/cozy/component.cml",
           "src/main/car/abi-manifest.json",
           "src/main/scala/fixture/PublicApi.scala",
-          "generated-source/main/fixture/GeneratedMain.scala",
+          "generated-source/main/scala/org/example/fixture/releasesource/ComponentReleaseSourcePackagingComponent.scala",
+          "generated-source/main/scala/org/example/fixture/releasesource/value/ReleaseInput.scala",
           "generated-source/test/fixture/GeneratedTest.scala"
         )
         _stage_entries(staging) shouldBe expectedentries
@@ -180,8 +214,10 @@ final class CozyReleaseSourcePackagingIntegrationSpec
           Files.readAllBytes(abimanifest).toVector
         Files.readAllBytes(staging.resolve("src/main/scala/fixture/PublicApi.scala")).toVector shouldBe
           Files.readAllBytes(source).toVector
-        Files.readAllBytes(staging.resolve("generated-source/main/fixture/GeneratedMain.scala")).toVector shouldBe
-          Files.readAllBytes(mainmanaged).toVector
+        mainmanaged.foreach { generated =>
+          val staged = staging.resolve("generated-source/main").resolve(mainmanagedroot.relativize(generated.toPath))
+          Files.readAllBytes(staged).toVector shouldBe Files.readAllBytes(generated.toPath).toVector
+        }
         Files.readAllBytes(staging.resolve("generated-source/test/fixture/GeneratedTest.scala")).toVector shouldBe
           Files.readAllBytes(testmanaged).toVector
       }
@@ -201,6 +237,7 @@ final class CozyReleaseSourcePackagingIntegrationSpec
        |  component:
        |    version: $componentversion
        |build:
+       |  scalaVersion: 3.3.8
        |  cozyVersion: $cozyversion
        |  dependencies:
        |    compile:

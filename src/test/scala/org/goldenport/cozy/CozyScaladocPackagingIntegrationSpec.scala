@@ -40,7 +40,7 @@ final class CozyScaladocPackagingIntegrationSpec
       _with_temp_dir("sbt-cozy-scaladoc-packaging") { projectroot =>
         Given("the verified immutable Cozy/CNCF production pair and a minimal CAR project with public Scaladoc staging")
         _verify_cozy_version(projectroot, classpath, cozyversion)
-        val delegatecommand = Seq("java", "-cp", classpath, "cozy.Cozy")
+        val delegatecommand = CozyIntegrationRuntime.delegateCommand(classpath)
         val componentversion = "0.0.1-SNAPSHOT"
         _write(
           projectroot.resolve("src/main/scala/fixture/PublicApi.scala"),
@@ -338,6 +338,7 @@ final class CozyScaladocPackagingIntegrationSpec
   }
 
   private def _ordinary_build: String = {
+    val catalogargs = CozyIntegrationRuntime.catalogArguments.map(_quoted).mkString("Seq[String](", ", ", ")")
     s"""import org.goldenport.cozy.CozyPlugin.autoImport._
        |import org.goldenport.cozy.CozyProjectIdentityContract
        |def common = Seq(
@@ -349,7 +350,7 @@ final class CozyScaladocPackagingIntegrationSpec
        |  ).manifestMetadata,
        |  Compile / sourceGenerators := Seq.empty,
        |  Compile / unmanagedJars += Attributed.blank((ThisBuild / baseDirectory).value / "runtime/goldenport-cncf_3.jar"),
-       |  cozyDelegateCommand := Seq("java", "-cp", IO.read((ThisBuild / baseDirectory).value / "cozy-runtime-classpath.txt").trim, "cozy.Cozy"),
+       |  cozyDelegateCommand := Seq("java", "-cp", IO.read((ThisBuild / baseDirectory).value / "cozy-runtime-classpath.txt").trim, "cozy.Cozy") ++ $catalogargs,
        |  cozyDelegateProjectDir := None,
        |  cozyLocalWarehouseDir := (ThisBuild / baseDirectory).value / "warehouse",
        |  cozyWarehouseDir := (ThisBuild / baseDirectory).value / "production-warehouse"
