@@ -2,7 +2,7 @@ import sbt.ScriptedPlugin
 import sbt.ScriptedPlugin.autoImport._
 
 ThisBuild / organization := "org.goldenport"
-ThisBuild / version := "0.1.20"
+ThisBuild / version := "1.0.0"
 ThisBuild / description := "sbt plugin for cozy/CML Scala source generation and CAR/SAR packaging"
 
 ThisBuild / publishArtifact := true
@@ -39,7 +39,7 @@ lazy val root = (project in file("."))
   .settings(
     name := "sbt-cozy",
     sbtPlugin := true,
-    scalaVersion := "2.12.20",
+    scalaVersion := "2.12.21",
     scalacOptions ++= Seq("-deprecation", "-feature", "-unchecked"),
     Compile / scalafix / unmanagedSources := (Compile / unmanagedSources).value,
     Compile / scalafix / managedSources := Nil,
@@ -49,7 +49,7 @@ lazy val root = (project in file("."))
     libraryDependencies ++= Seq(
       "io.circe" %% "circe-core" % "0.14.13",
       "io.circe" %% "circe-parser" % "0.14.13",
-      "org.goldenport" % "cncf-collaborator-api" % "0.2.0",
+      "org.goldenport" % "cncf-collaborator-api" % "1.0.0",
       "org.scalatest" %% "scalatest" % "3.2.19" % Test,
       "org.scalacheck" %% "scalacheck" % "1.19.0" % Test
     ),
